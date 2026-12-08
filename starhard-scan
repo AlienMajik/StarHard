@@ -1,14 +1,288 @@
 #!/usr/bin/env bash
-# StarHard weekly scan: ClamAV, unhide, package integrity, Lynis.
+# StarHard scans.
+#   weekly (starhard-scan.timer):    ClamAV, unhide, package integrity, Lynis
+#   daily  (starhard-persist.timer): starhard-scan --persist — persistence sweep
 # Interactive (terminal): live progress bars and stage summaries.
-# Timer / non-terminal: silent, log only.   Log: /var/log/starhard/scan-<date>.log
+# Timer / non-terminal: silent, log only.   Logs: /var/log/starhard/scan-<date>.log, persist-<time>.log
 # Options: --quiet (no terminal output)   --clam-only   --no-clam
-QUIET=0; CLAM_ONLY=0; NO_CLAM=0
-for a in "$@"; do case "$a" in --quiet) QUIET=1;; --clam-only) CLAM_ONLY=1;; --no-clam) NO_CLAM=1;; esac; done
+#          --persist         snapshot autostart/cron/units/keys/SUID/PAM/hooks/modules, report what changed
+#          --persist-ack     mark every reported persistence change as reviewed (starhard-status stops flagging)
+#          --persist-rebase  take a new snapshot without alerting (StarHard.sh runs this after it changes files)
+QUIET=0; CLAM_ONLY=0; NO_CLAM=0; PERSIST=""
+for a in "$@"; do
+    case "$a" in
+        --quiet) QUIET=1;; --clam-only) CLAM_ONLY=1;; --no-clam) NO_CLAM=1;;
+        --persist) PERSIST=sweep;; --persist-ack) PERSIST=ack;; --persist-rebase) PERSIST=rebase;;
+        -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    esac
+done
+
+#=============================================================== library =====
+# Side-effect free: tests source this file with STARHARD_SCAN_LIB=1 and stop at the marker below.
+
+# The same function as in starhard-status (tests check that the two copies stay identical).
+pkg_verify () 
+{ 
+    local f="$1" c p q line want have md5f pk alts=();
+    [[ -e "$f" ]] || { 
+        echo "unowned";
+        return 0
+    };
+    if command -v dpkg-query > /dev/null 2>&1; then
+        alts=("$f");
+        case "$f" in 
+            /usr/bin/* | /usr/sbin/* | /usr/lib/* | /usr/lib64/*)
+                alts+=("${f#/usr}")
+            ;;
+            /bin/* | /sbin/* | /lib/* | /lib64/*)
+                alts+=("/usr$f")
+            ;;
+        esac;
+        p="";
+        for c in "${alts[@]}";
+        do
+            while IFS= read -r line; do
+                [[ "$line" == "diversion by"* ]] && continue;
+                if [[ "$line" == *": $c" ]]; then
+                    q="${line%: "$c"}";
+                    p="${q%%,*}";
+                    break 2;
+                fi;
+            done < <(dpkg-query -S "$c" 2> /dev/null);
+        done;
+        [[ -n "$p" ]] || { 
+            echo "unowned";
+            return 0
+        };
+        pk="${p%%:*}";
+        want="";
+        for md5f in "/var/lib/dpkg/info/$p.md5sums" "/var/lib/dpkg/info/$pk.md5sums" /var/lib/dpkg/info/"$pk":*.md5sums;
+        do
+            [[ -f "$md5f" ]] || continue;
+            want="$(awk -v r="${c#/}" '{h=$1; sub(/^[0-9a-f]+ +/,""); if ($0==r) {print h; exit}}' "$md5f")";
+            [[ -n "$want" ]] && break;
+        done;
+        have="$(md5sum < "$f" 2> /dev/null | cut -c1-32)";
+        if [[ -n "$want" ]]; then
+            [[ "$want" == "$have" ]] && echo "ok $pk" || echo "modified $pk";
+            return 0;
+        fi;
+        want="$(dpkg-query -W -f='${Conffiles}\n' "$p" 2> /dev/null | awk -v f="$c" '$1==f {print $2; exit}')";
+        if [[ -n "$want" ]]; then
+            [[ "$want" == "$have" ]] && echo "ok $pk" || echo "conf $pk";
+        else
+            echo "ok $pk";
+        fi;
+    else
+        if command -v rpm > /dev/null 2>&1; then
+            p="$(rpm -qf --qf '%{NAME}\n' "$f" 2> /dev/null | head -1)";
+            [[ -n "$p" && "$p" != *" "* ]] || { 
+                echo "unowned";
+                return 0
+            };
+            line="$(rpm -Vf "$f" 2> /dev/null | awk -v f="$f" '$NF==f')";
+            if [[ -z "$line" || "${line:2:1}" != "5" ]]; then
+                echo "ok $p";
+            else
+                if [[ "$line" == *" c /"* ]]; then
+                    echo "conf $p";
+                else
+                    echo "modified $p";
+                fi;
+            fi;
+        else
+            if command -v pacman > /dev/null 2>&1; then
+                p="$(pacman -Qoq "$f" 2> /dev/null | head -1)";
+                [[ -n "$p" ]] || { 
+                    echo "unowned";
+                    return 0
+                };
+                line="$(pacman -Qkk "$p" 2> /dev/null | grep -F " $f " | grep -Ei 'checksum|mismatch')";
+                if [[ -z "$line" ]]; then
+                    echo "ok $p";
+                else
+                    if [[ "$f" == /etc/* ]]; then
+                        echo "conf $p";
+                    else
+                        echo "modified $p";
+                    fi;
+                fi;
+            else
+                echo "unowned";
+            fi;
+        fi;
+    fi
+}
+
+# Where persistence hides. Every entry: kind <TAB> path <TAB> type(f|l) <TAB> link-target <TAB> uid:gid:mode
+inv() {
+    local kind="$1" p; shift
+    for p in "$@"; do
+        [[ -e "$p" || -L "$p" ]] || continue
+        find "$p" -xdev -maxdepth 4 \( -type f -o -type l \) -printf "$kind\t%p\t%y\t%l\t%U:%G:%m\n" 2>/dev/null
+    done
+}
+persist_homes() {
+    getent passwd 2>/dev/null | awk -F: '($3 == 0 || ($3 >= 1000 && $3 < 65534)) && $6 ~ /^\/./ {print $6}' | sort -u
+}
+persist_sources() {
+    local h b d m
+    inv systemd   /etc/systemd/system /etc/systemd/user /etc/systemd/system-generators /etc/systemd/user-generators /usr/local/lib/systemd
+    inv cron      /etc/crontab /etc/anacrontab /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly \
+                  /var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron/atjobs /var/spool/at
+    [[ -d /var/spool/cron && ! -d /var/spool/cron/crontabs && ! -d /var/spool/cron/tabs ]] && inv cron /var/spool/cron
+    inv autostart /etc/xdg/autostart
+    inv shell     /etc/profile /etc/profile.d /etc/bash.bashrc /etc/bashrc /etc/environment /etc/zshenv /etc/zprofile /etc/zshrc \
+                  /etc/zsh/zshenv /etc/zsh/zprofile /etc/zsh/zshrc /etc/zsh/zlogin
+    inv sshd      /etc/ssh/sshd_config /etc/ssh/sshd_config.d /etc/ssh/sshrc
+    inv sudo      /etc/sudoers /etc/sudoers.d
+    inv pam       /etc/pam.d
+    inv preload   /etc/ld.so.preload /etc/ld.so.conf /etc/ld.so.conf.d
+    inv udev      /etc/udev/rules.d
+    inv init      /etc/rc.local /etc/rc.d/rc.local /etc/init.d
+    inv hook      /etc/apt/apt.conf.d /etc/NetworkManager/dispatcher.d /etc/network/if-up.d /etc/network/if-pre-up.d \
+                  /etc/network/if-down.d /etc/pacman.d/hooks /etc/update-motd.d /etc/X11/Xsession.d /etc/X11/xinit/xinitrc.d \
+                  /etc/polkit-1/rules.d /etc/polkit-1/localauthority
+    inv modload   /etc/modules /etc/modules-load.d /etc/modprobe.d
+    inv binpath   /usr/local/bin /usr/local/sbin
+    while IFS= read -r h; do
+        inv autostart "$h/.config/autostart"
+        inv systemd   "$h/.config/systemd/user"
+        inv shell     "$h/.bashrc" "$h/.bash_profile" "$h/.bash_login" "$h/.profile" "$h/.bash_logout" "$h/.zshrc" \
+                      "$h/.zprofile" "$h/.zshenv" "$h/.zlogin" "$h/.config/fish/config.fish" "$h/.xprofile" \
+                      "$h/.xsessionrc" "$h/.xinitrc" "$h/.pam_environment"
+        inv sshkeys   "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2" "$h/.ssh/rc"
+        inv binpath   "$h/.local/bin"
+    done < <(persist_homes)
+    # PAM modules (skip /lib, /lib64 when they are merged-/usr symlinks: same files, other path)
+    for b in /usr/lib /usr/lib64 /lib /lib64; do
+        [[ -d "$b" && ! -L "$b" ]] || continue
+        inv pammod "$b/security"
+        for d in "$b"/*/security; do [[ -d "$d" ]] && inv pammod "$d"; done
+    done
+    # SUID/SGID programs on every local filesystem that honours them
+    while IFS= read -r m; do
+        # container image layers hold their own SUID files; they are not this host's programs
+        find "$m" -xdev \( -path '*/containers/storage' -o -path /var/lib/docker -o -path /var/lib/containerd \
+            -o -path /var/lib/lxc -o -path /var/lib/lxd -o -path /var/lib/machines -o -path '*/.local/share/docker' \) -prune \
+            -o \( -perm -4000 -o -perm -2000 \) -type f -printf "suid\t%p\tf\t\t%U:%G:%m\n" 2>/dev/null
+    done < <(findmnt -rn -o TARGET,FSTYPE,OPTIONS 2>/dev/null \
+             | awk '$2 ~ /^(ext[234]|xfs|btrfs|f2fs|zfs|jfs|bcachefs)$/ && $3 !~ /(^|,)nosuid(,|$)/ {print $1}')
+    # loaded kernel modules, by the file they were loaded from
+    while read -r m _; do
+        d="$(modinfo -n "$m" 2>/dev/null)"
+        [[ -f "$d" ]] && printf 'kmod\t%s\tf\t\t%s\n' "$d" "$(stat -c '%u:%g:%a' "$d")"
+    done < /proc/modules
+    return 0
+}
+
+# persist_inventory -> kind <TAB> path <TAB> digest(sha256 | ->link-target) <TAB> uid:gid:mode, one line per path
+persist_inventory() {
+    local raw line h p kind path t link meta
+    raw="$(mktemp)"
+    persist_sources | sort -t $'\t' -k2,2 -u > "$raw"
+    declare -A H=()
+    while IFS= read -r line; do
+        [[ "$line" == \\* ]] && continue          # sha256sum escapes odd file names; skip those
+        h="${line%% *}"; p="${line#*  }"; H["$p"]="$h"
+    done < <(awk -F'\t' '$3 == "f" {print $2}' "$raw" | tr '\n' '\0' | xargs -0 -r sha256sum 2>/dev/null)
+    while IFS=$'\t' read -r kind path t link meta; do
+        if [[ "$t" == l ]]; then printf '%s\t%s\t->%s\t%s\n' "$kind" "$path" "$link" "$meta"
+        else printf '%s\t%s\t%s\t%s\n' "$kind" "$path" "${H[$path]:-?}" "$meta"; fi
+    done < "$raw"
+    rm -f "$raw"
+}
+
+# persist_diff <old> <new> -> NEW|CHANGED|GONE <TAB> kind <TAB> path <TAB> digest
+persist_diff() {
+    awk -F'\t' '
+        NR == FNR { o[$2] = $3 "\t" $4; k[$2] = $1; next }
+        {
+            if (!($2 in o))                 print "NEW\t" $1 "\t" $2 "\t" $3
+            else if (o[$2] != $3 "\t" $4)   print "CHANGED\t" $1 "\t" $2 "\t" $3
+            delete o[$2]
+        }
+        END { for (p in o) print "GONE\t" k[p] "\t" p "\t-" }' "$1" "$2" | sort -t $'\t' -k3,3
+}
+
+# persist_verdict <what> <kind> <path> <digest> -> verdict(alert|info) <TAB> explanation
+persist_verdict() {
+    local what="$1" kind="$2" path="$3" dg="$4" tgt v
+    [[ "$what" == GONE ]] && { printf 'info\tremoved\n'; return 0; }
+    if [[ "$dg" == "->"* ]]; then
+        tgt="${dg#->}"
+        if [[ "$tgt" == /dev/null ]]; then printf 'info\tunit masked\n'
+        elif [[ "$kind" == systemd && "$tgt" =~ ^(/usr)?/lib/systemd/|^/usr/share/ ]]; then printf 'info\tpackaged unit enabled\n'
+        elif [[ "$tgt" != /* ]]; then printf 'info\trelative link -> %s\n' "$tgt"
+        else printf 'alert\tlink -> %s\n' "$tgt"; fi
+        return 0
+    fi
+    if [[ "$kind" == kmod && "$path" == */updates/dkms/* ]] \
+       && compgen -G "/var/lib/dkms/*/*/*/*/module/$(basename "${path%%.ko*}").ko*" >/dev/null; then
+        printf 'info\tDKMS-built module\n'; return 0
+    fi
+    v="$(pkg_verify "$path")"
+    case "$v" in
+        ok\ *)       printf 'info\tmatches package %s\n' "${v#ok }" ;;
+        conf\ *)
+            if [[ "$kind" =~ ^(sudo|pam|sshd|preload)$ ]]; then printf 'alert\tconfig of %s edited\n' "${v#conf }"
+            else printf 'info\tconfig of %s edited\n' "${v#conf }"; fi ;;
+        modified\ *) printf 'alert\tDIFFERS from package %s\n' "${v#modified }" ;;
+        *)           printf 'alert\tnot from any package\n' ;;
+    esac
+}
+
+# persist_report <old> <new> [fixed-verdict] -> the log rows: what kind path verdict explanation
+persist_report() {
+    local what kind path dg vr
+    while IFS=$'\t' read -r what kind path dg; do
+        if [[ -n "${3:-}" ]]; then vr="info	$3"; else vr="$(persist_verdict "$what" "$kind" "$path" "$dg")"; fi
+        printf '%s\t%s\t%s\t%s\n' "$what" "$kind" "$path" "$vr"
+    done < <(persist_diff "$1" "$2")
+}
+
+[[ "${STARHARD_SCAN_LIB:-0}" == "1" ]] && return 0 2>/dev/null
+#================================================================ main =======
 [[ -t 1 ]] || QUIET=1
 [[ $EUID -ne 0 ]] && { echo "Run as root: sudo starhard-scan"; exit 1; }
-
 mkdir -p /var/log/starhard /var/lib/starhard
+
+if [[ -n "$PERSIST" ]]; then
+    SNAP=/var/lib/starhard/persist.snapshot
+    umask 077
+    case "$PERSIST" in
+        ack)
+            touch /var/lib/starhard/persist.ack
+            echo "Persistence changes reported so far are marked as reviewed."
+            exit 0 ;;
+        sweep|rebase)
+            NEWSNAP="$(mktemp /var/lib/starhard/persist.snapshot.XXXXXX)"
+            persist_inventory > "$NEWSNAP"
+            PLOG="/var/log/starhard/persist-$(date +%Y%m%d-%H%M%S).log"
+            if [[ ! -s "$SNAP" ]]; then
+                printf '# persistence baseline created: %s entries\n' "$(grep -c . "$NEWSNAP")" > "$PLOG"
+                [[ $QUIET -eq 1 ]] || echo "Persistence baseline created: $(grep -c . "$NEWSNAP") entries watched."
+            else
+                fixed=""; [[ "$PERSIST" == rebase ]] && fixed="re-baselined after a StarHard run"
+                rows="$(persist_report "$SNAP" "$NEWSNAP" "$fixed")"
+                if [[ -n "$rows" ]]; then
+                    { printf '# persistence sweep %s (%s)\n' "$(date '+%F %T')" "$PERSIST"; printf '%s\n' "$rows"; } > "$PLOG"
+                    na="$(awk -F'\t' '$4 == "alert"' <<< "$rows" | grep -c .)"
+                    [[ $na -gt 0 ]] && logger -t starhard-persist "$na unexplained change(s) in persistence locations — see $PLOG"
+                    if [[ $QUIET -eq 0 ]]; then
+                        echo "Persistence sweep: $(grep -c . <<< "$rows") change(s), $na unexplained — $PLOG"
+                        awk -F'\t' '$4 == "alert" {printf "  %-7s %-9s %s  (%s)\n", $1, $2, $3, $5}' <<< "$rows"
+                    fi
+                else
+                    [[ $QUIET -eq 1 ]] || echo "Persistence sweep: no changes."
+                fi
+            fi
+            mv -f "$NEWSNAP" "$SNAP"; chmod 600 "$SNAP"
+            ls -t /var/log/starhard/persist-*.log 2>/dev/null | tail -n +91 | xargs -r rm -f
+            exit 0 ;;
+    esac
+fi
+
 LOG="/var/log/starhard/scan-$(date +%F).log"
 TMP="$(mktemp -d /tmp/starhard-scan.XXXXXX)"; trap 'rm -rf "$TMP"' EXIT
 T0=$(date +%s)
