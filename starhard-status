@@ -127,7 +127,18 @@ else
         c="$(grep -m1 -E '^ *Changed entries:' "$aidelog" | awk '{print $NF}')"
         if [[ -n "$a$r$c" ]]; then
             if [[ "${a:-0}" -gt 5000 || "${r:-0}" -gt 5000 ]]; then
-                bad "AIDE baseline is stale (added ${a:-0}, removed ${r:-0}) — reports are noise until you rebuild: aideinit --yes --force"
+                # Thousands of entries a day is churn in volatile paths (caches, downloads, temp),
+                # not a stale baseline: a rebuild alone brings it straight back. Show where it comes from.
+                bad "Daily AIDE report is noise (added ${a:-0}, removed ${r:-0}, changed ${c:-0}) — busiest directories:"
+                grep -E '^[fdlbcps][-+]{8,}:? */' "$aidelog" | sed -E 's/^[^/]*//' | cut -d/ -f1-4 \
+                    | sort | uniq -c | sort -rn | head -6 | while read -r n d; do detail "$(printf '%6s  %s' "$n" "$d")"; done
+                if [[ -f /etc/aide/aide.conf.d/90_starhard_volatile ]]; then
+                    note "Exclude what churns by design in /etc/aide/aide.conf.d/91_starhard_local, then: starhard-aide-refresh"
+                elif [[ -d /etc/aide/aide.conf.d ]]; then
+                    note "Re-run StarHard.sh to install the volatile-path exclusions (90_starhard_volatile), or add your own to /etc/aide/aide.conf.d/"
+                else
+                    note "Exclude what churns by design (caches, downloads, temp) in your aide.conf, then: starhard-aide-refresh"
+                fi
             else
                 note "Last check (${aage}d ago): added ${a:-0}, removed ${r:-0}, changed ${c:-0} — $aidelog"
             fi
@@ -142,9 +153,29 @@ else
         fi
     fi
 fi
-upd="$(find /var/log/starhard -maxdepth 1 -name 'aideupd-*.log' -mtime "-$DAYS" 2>/dev/null | wc -l)"
-[[ "${upd:-0}" -gt 0 ]] && note "Baseline auto-refreshed $upd time(s) after package changes — what each refresh absorbed: /var/log/starhard/aideupd-*.log"
-[[ -e /var/lib/starhard/aide-refresh-needed ]] && note "Baseline refresh pending (packages changed; runs within minutes)"
+# Each refresh report ends with how the run went ("StarHard: baseline replaced" / "... FAILED" /
+# "... INTERRUPTED"); reports from before StarHard wrote that line are counted as unknown.
+upd_ok=0; upd_bad=0; upd_unk=0; upd_last_bad=""
+while IFS= read -r f; do
+    last="$(tail -n 1 "$f" 2>/dev/null)"
+    case "$last" in
+        "StarHard: baseline replaced"*) upd_ok=$((upd_ok + 1)) ;;
+        "StarHard: refresh "*)          upd_bad=$((upd_bad + 1)); upd_last_bad="$f: ${last#StarHard: }" ;;
+        *)                              upd_unk=$((upd_unk + 1)) ;;
+    esac
+done < <(find /var/log/starhard -maxdepth 1 -name 'aideupd-*.log' -mtime "-$DAYS" 2>/dev/null | sort)
+[[ $upd_ok -gt 0 ]] && note "Baseline refreshed $upd_ok time(s) after package changes — what each absorbed: /var/log/starhard/aideupd-*.log"
+if [[ $upd_bad -gt 0 ]]; then
+    bad "$upd_bad baseline refresh(es) did not complete — last: $upd_last_bad"
+fi
+[[ $upd_unk -gt 0 ]] && note "$upd_unk older refresh report(s) predate outcome tracking — completion unknown"
+if [[ -e /var/lib/starhard/aide-refresh-needed ]]; then
+    if systemctl is-active -q starhard-aide-refresh.service 2>/dev/null; then
+        note "Baseline refresh running now (a full scan can take an hour or more)"
+    else
+        note "Baseline refresh pending (starts within minutes, or after the next boot if a shutdown interrupted it)"
+    fi
+fi
 
 hdr "Audit trail (auditd) — last $DAYS days"
 if command -v ausearch >/dev/null 2>&1 && systemctl is-active -q auditd 2>/dev/null; then

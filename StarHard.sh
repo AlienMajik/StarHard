@@ -24,7 +24,10 @@
 #   * --rollback original|latest|<timestamp>: the first-ever state of every file,
 #     mode, service and firewall setting is kept in /var/backups/starhard/original
 #   * auditd: delete/perm_mod rules narrowed on desktop, log retention raised;
-#     AIDE baseline refreshed automatically after package transactions;
+#     AIDE baseline refreshed automatically after package transactions
+#     (an interrupted refresh resumes after the next boot; it shares Debian's
+#     dailyaidecheck lock; volatile paths — caches, Downloads, browser
+#     storage, /tmp, flatpak objects — excluded via aide.conf.d/90_starhard_volatile);
 #     USB lock watcher is event-driven and fails closed
 #   * Opt-in sections: 21 kernel boot parameters (--boot-params), 22 systemd
 #     sandboxing for network daemons (--sandbox-services), 23 Docker daemon
@@ -2282,6 +2285,67 @@ EOF
         write_timer starhard-aide-check "StarHard daily AIDE integrity check" daily /usr/local/sbin/starhard-aide-check
     fi
 
+    # Volatile paths. Debian's aide.conf.d ends with `/ 0 Full` (99_aide_root): every cache, download
+    # and temp file on the box is in the baseline, so each daily report lists tens of thousands of
+    # added/removed entries and the few that matter drown. Only places that churn by design are
+    # dropped; persistence spots stay monitored (dotfiles, ~/.ssh, ~/.config/autostart,
+    # ~/.config/systemd, ~/.local/bin, browser Extensions, agent plugins/skills/settings).
+    # Paths use [.] instead of \. so the rules read the same under every AIDE escaping convention.
+    local aide_d=/etc/aide/aide.conf.d
+    if [[ -d $aide_d ]] && grep -qE "^@@x?_?include[[:space:]]+$aide_d" /etc/aide/aide.conf 2>/dev/null; then
+        local vol_old=""
+        [[ -f $aide_d/90_starhard_volatile ]] && vol_old="$(cat "$aide_d/90_starhard_volatile")"
+        write_file "$aide_d/90_starhard_volatile" 644 <<'EOF'
+# StarHard: paths that change constantly by design — kept out of the AIDE baseline.
+# Managed by StarHard.sh (overwritten on re-run). Your own additions: 91_starhard_local
+# Test a path with:  aide -c /etc/aide/aide.conf -p f:/some/path
+
+# per-user caches, downloads, trash (ClamAV scans ~/Downloads weekly)
+!/(root|home/[^/]+)/[.]cache(/|$)
+!/(root|home/[^/]+)/Downloads(/|$)
+!/(root|home/[^/]+)/[.]local/share/Trash(/|$)
+!/(root|home/[^/]+)/[.]npm/_(cacache|logs|npx)(/|$)
+!/(root|home/[^/]+)/[.]cargo/registry(/|$)
+!/(root|home/[^/]+)/go/pkg/mod(/|$)
+
+# Chromium/Electron profile storage (Brave, Chrome, Chromium, Edge, Vivaldi, VS Code, Electron apps).
+# Extensions/, Preferences and the rest of the profile stay monitored.
+!/(root|home/[^/]+)/[.]config/.+/(Cache|Code.Cache|GPUCache|DawnCache|DawnGraphiteCache|DawnWebGPUCache|ShaderCache|GrShaderCache|GraphiteDawnCache|IndexedDB|Local.Storage|Session.Storage|Service.Worker|Sessions|Sessions_Encrypted|blob_storage|shared_proto_db|WebStorage|File.System|Crashpad|Crash.Reports|component_crx_cache|Safe.Browsing|Site.Characteristics.Database|Feature.Engagement.Tracker|PKIMetadata|CertificateRevocation|optimization_guide_model_store|Partitions|logs)(/|$)
+# Firefox profile storage (extensions/ stays monitored)
+!/(root|home/[^/]+)/[.]mozilla/firefox/[^/]+/(cache2|storage|sessionstore-backups|datareporting|saved-telemetry-pings|crashes|minidumps|startupCache|thumbnails)(/|$)
+
+# AI coding agents: transcripts, worktrees, caches. settings, hooks, plugins and skills stay monitored.
+!/(root|home/[^/]+)/[.]claude/(projects|todos|shell-snapshots|statsig|file-history|session-env|paste-cache|cache|backups|telemetry|debug|state|sessions|ide)(/|$)
+!/(root|home/[^/]+)/[.]codex/(worktrees|sessions|archived_sessions|tmp|[.]tmp|cache|attachments|sqlite|log|visualizations)(/|$)
+
+# tmpfs and scratch space: contents only (the directories themselves stay checked)
+!/tmp/.
+!/dev/shm/.
+!/run/user/.
+!/run/systemd/journal/.
+
+# Flatpak object store is content-addressed and verified by ostree (flatpak repair).
+# Installed apps/runtimes under app/ and runtime/ stay monitored.
+!/var/lib/flatpak/(repo|appstream|[.]removed)(/|$)
+!/(root|home/[^/]+)/[.]local/share/flatpak/(repo|appstream|[.]removed)(/|$)
+EOF
+        if [[ $DRY_RUN -eq 0 && ! -e $aide_d/91_starhard_local ]]; then
+            record_rm "$aide_d/91_starhard_local"
+            cat > "$aide_d/91_starhard_local" <<'EOF'
+# StarHard: your own AIDE exclusions — never overwritten. One rule per line, e.g.
+#   !/home/[^/]+/[.]config/SomeApp/cache(/|$)
+# Find what churns in the daily report:  starhard-status  (AIDE section lists the top directories)
+# Test a path:  aide -c /etc/aide/aide.conf -p f:/some/path
+EOF
+            chmod 644 "$aide_d/91_starhard_local"
+        fi
+        if [[ $DRY_RUN -eq 0 && "$vol_old" != "$(cat "$aide_d/90_starhard_volatile")" && -f /var/lib/aide/aide.db ]]; then
+            mkdir -p "$STATE_DIR"
+            touch /var/lib/starhard/aide-refresh-needed
+            info "AIDE exclusions changed — baseline refresh queued (runs in the background, can take an hour or more)"
+        fi
+    fi
+
     # Baseline refresh after package transactions. Without it every upgrade turns the daily report
     # into thousands of "changed" lines and the report stops being read.
     write_file /usr/local/sbin/starhard-aide-refresh 755 <<'EOF'
@@ -2289,32 +2353,76 @@ EOF
 # StarHard: refresh the AIDE baseline (runs by itself a few minutes after packages change).
 # `aide --update` first REPORTS every difference against the old baseline, then writes the new one,
 # so nothing is absorbed silently: each report is kept as /var/log/starhard/aideupd-<timestamp>.log
+#
+# The last line of each report says how the run ended — starhard-status reads it:
+#   "StarHard: baseline replaced" | "StarHard: refresh FAILED ..." | "StarHard: refresh INTERRUPTED ..."
 FLAG=/var/lib/starhard/aide-refresh-needed
+START=/var/lib/starhard/aide-refresh.started
+LOCKDIR=/run/aide
+LOCK="$LOCKDIR/dailyaidecheck.lock"
+LOG=""
+LOCKED=""
 mkdir -p /var/log/starhard /var/lib/starhard
+mark() { [ -n "$LOG" ] && echo "StarHard: $*" >> "$LOG"; }
+unlock() { [ -n "$LOCKED" ] && dotlockfile -u "$LOCK" 2>/dev/null; LOCKED=""; }
+# A full scan can take hours. If it is stopped part-way (shutdown, reboot, systemctl stop), put the
+# flag back so the path unit starts the refresh again after the next boot instead of dropping it.
+on_signal() { touch "$FLAG"; mark "refresh INTERRUPTED — will run again after the next boot"; unlock; exit 1; }
+trap on_signal TERM INT HUP
 # started by the package-manager hook: let the transaction and its triggers finish first
 [ "$1" = "--settle" ] && sleep 300
 rm -f "$FLAG"
 LOG="/var/log/starhard/aideupd-$(date +%Y%m%d-%H%M%S).log"
+: > "$LOG"
+# Debian's dailyaidecheck writes the same aide.db.new: take its lock so the two never run at once
+# (waits for a running daily check; a daily check that starts meanwhile skips one night).
+if [ -d "$LOCKDIR" ] && command -v dotlockfile >/dev/null 2>&1; then
+    # -p records this script's PID (dotlockfile's parent) so a stale lock is recognised as such
+    if dotlockfile -p -r 120 -l "$LOCK"; then
+        LOCKED=1
+    else
+        mark "refresh FAILED — could not get $LOCK (daily AIDE check still running?)"
+        logger -t starhard-aide "baseline refresh FAILED: AIDE lock busy — run starhard-aide-refresh later"
+        exit 1
+    fi
+fi
+touch "$START"
 if command -v aide.wrapper >/dev/null 2>&1; then
-    aide.wrapper --update > "$LOG" 2>&1
+    aide.wrapper --update >> "$LOG" 2>&1
 elif [ -f /etc/aide/aide.conf ]; then
-    aide --update -c /etc/aide/aide.conf > "$LOG" 2>&1
+    aide --update -c /etc/aide/aide.conf >> "$LOG" 2>&1
 else
-    aide --update > "$LOG" 2>&1
+    aide --update >> "$LOG" 2>&1
 fi
 rc=$?
 # 0-7: finished (bits say added/removed/changed). 14 and up: error — keep the old baseline.
 if [ $rc -ge 14 ]; then
+    unlock
+    mark "refresh FAILED (aide rc=$rc) — old baseline kept"
     logger -t starhard-aide "baseline refresh FAILED (rc=$rc) — see $LOG"
     exit 1
 fi
+# Only a database written by THIS run counts: an older aide.db.new (e.g. left by the daily check)
+# must never be promoted to baseline.
 moved=0
 for ext in "" ".gz"; do
-    if [ -f "/var/lib/aide/aide.db.new$ext" ]; then
-        mv -f "/var/lib/aide/aide.db.new$ext" "/var/lib/aide/aide.db$ext" && moved=1
+    new="/var/lib/aide/aide.db.new$ext"
+    if [ -f "$new" ] && [ "$new" -nt "$START" ]; then
+        mv -f "$new" "/var/lib/aide/aide.db$ext" && moved=1
+        # Debian runs its daily check as _aide
+        id _aide >/dev/null 2>&1 && chown _aide:_aide "/var/lib/aide/aide.db$ext"
     fi
 done
-[ $moved -eq 1 ] && logger -t starhard-aide "baseline refreshed — the differences it absorbed are listed in $LOG"
+unlock
+rm -f "$START"
+if [ $moved -eq 1 ]; then
+    mark "baseline replaced"
+    logger -t starhard-aide "baseline refreshed — the differences it absorbed are listed in $LOG"
+else
+    mark "refresh FAILED — aide finished (rc=$rc) but wrote no new database; old baseline kept"
+    logger -t starhard-aide "baseline refresh FAILED: no new database written — see $LOG"
+    exit 1
+fi
 # keep the last 20 refresh reports
 ls -t /var/log/starhard/aideupd-*.log 2>/dev/null | tail -n +21 | xargs -r rm -f
 exit 0
@@ -2848,7 +2956,18 @@ else
         c="$(grep -m1 -E '^ *Changed entries:' "$aidelog" | awk '{print $NF}')"
         if [[ -n "$a$r$c" ]]; then
             if [[ "${a:-0}" -gt 5000 || "${r:-0}" -gt 5000 ]]; then
-                bad "AIDE baseline is stale (added ${a:-0}, removed ${r:-0}) — reports are noise until you rebuild: aideinit --yes --force"
+                # Thousands of entries a day is churn in volatile paths (caches, downloads, temp),
+                # not a stale baseline: a rebuild alone brings it straight back. Show where it comes from.
+                bad "Daily AIDE report is noise (added ${a:-0}, removed ${r:-0}, changed ${c:-0}) — busiest directories:"
+                grep -E '^[fdlbcps][-+]{8,}:? */' "$aidelog" | sed -E 's/^[^/]*//' | cut -d/ -f1-4 \
+                    | sort | uniq -c | sort -rn | head -6 | while read -r n d; do detail "$(printf '%6s  %s' "$n" "$d")"; done
+                if [[ -f /etc/aide/aide.conf.d/90_starhard_volatile ]]; then
+                    note "Exclude what churns by design in /etc/aide/aide.conf.d/91_starhard_local, then: starhard-aide-refresh"
+                elif [[ -d /etc/aide/aide.conf.d ]]; then
+                    note "Re-run StarHard.sh to install the volatile-path exclusions (90_starhard_volatile), or add your own to /etc/aide/aide.conf.d/"
+                else
+                    note "Exclude what churns by design (caches, downloads, temp) in your aide.conf, then: starhard-aide-refresh"
+                fi
             else
                 note "Last check (${aage}d ago): added ${a:-0}, removed ${r:-0}, changed ${c:-0} — $aidelog"
             fi
@@ -2863,9 +2982,29 @@ else
         fi
     fi
 fi
-upd="$(find /var/log/starhard -maxdepth 1 -name 'aideupd-*.log' -mtime "-$DAYS" 2>/dev/null | wc -l)"
-[[ "${upd:-0}" -gt 0 ]] && note "Baseline auto-refreshed $upd time(s) after package changes — what each refresh absorbed: /var/log/starhard/aideupd-*.log"
-[[ -e /var/lib/starhard/aide-refresh-needed ]] && note "Baseline refresh pending (packages changed; runs within minutes)"
+# Each refresh report ends with how the run went ("StarHard: baseline replaced" / "... FAILED" /
+# "... INTERRUPTED"); reports from before StarHard wrote that line are counted as unknown.
+upd_ok=0; upd_bad=0; upd_unk=0; upd_last_bad=""
+while IFS= read -r f; do
+    last="$(tail -n 1 "$f" 2>/dev/null)"
+    case "$last" in
+        "StarHard: baseline replaced"*) upd_ok=$((upd_ok + 1)) ;;
+        "StarHard: refresh "*)          upd_bad=$((upd_bad + 1)); upd_last_bad="$f: ${last#StarHard: }" ;;
+        *)                              upd_unk=$((upd_unk + 1)) ;;
+    esac
+done < <(find /var/log/starhard -maxdepth 1 -name 'aideupd-*.log' -mtime "-$DAYS" 2>/dev/null | sort)
+[[ $upd_ok -gt 0 ]] && note "Baseline refreshed $upd_ok time(s) after package changes — what each absorbed: /var/log/starhard/aideupd-*.log"
+if [[ $upd_bad -gt 0 ]]; then
+    bad "$upd_bad baseline refresh(es) did not complete — last: $upd_last_bad"
+fi
+[[ $upd_unk -gt 0 ]] && note "$upd_unk older refresh report(s) predate outcome tracking — completion unknown"
+if [[ -e /var/lib/starhard/aide-refresh-needed ]]; then
+    if systemctl is-active -q starhard-aide-refresh.service 2>/dev/null; then
+        note "Baseline refresh running now (a full scan can take an hour or more)"
+    else
+        note "Baseline refresh pending (starts within minutes, or after the next boot if a shutdown interrupted it)"
+    fi
+fi
 
 hdr "Audit trail (auditd) — last $DAYS days"
 if command -v ausearch >/dev/null 2>&1 && systemctl is-active -q auditd 2>/dev/null; then
