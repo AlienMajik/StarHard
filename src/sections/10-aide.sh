@@ -90,6 +90,10 @@ EOF
 # Installed apps/runtimes under app/ and runtime/ stay monitored.
 !/var/lib/flatpak/(repo|appstream|[.]removed)(/|$)
 !/(root|home/[^/]+)/[.]local/share/flatpak/(repo|appstream|[.]removed)(/|$)
+
+# AppStream software-catalog caches, regenerated from the package lists on every refresh
+!/var/lib/(swcatalog|app-info)(/|$)
+!/var/cache/(swcatalog|app-info)(/|$)
 EOF
         if [[ $DRY_RUN -eq 0 && ! -e $aide_d/91_starhard_local ]]; then
             record_rm "$aide_d/91_starhard_local"

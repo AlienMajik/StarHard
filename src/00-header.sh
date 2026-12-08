@@ -16,6 +16,8 @@
 #     shell rc, authorized_keys, sudoers, PAM, preload, hooks, SUID, modules
 #   * AIDE: resumable lock-aware refresh, volatile-path exclusions, first
 #     baseline no longer silently missing on AIDE 0.19
+#   * Section 21: --boot-lockdown skips lockdown while unsigned modules are
+#     loaded (asks interactively; never with -y)
 #   * Section 15 (server): /proc hidepid; 25 (opt-in): outbound default-deny;
 #     26: boot chain & disk encryption report + --audit checks
 #   * Tests: systemd container stage, bats unit tests

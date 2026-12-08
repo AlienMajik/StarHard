@@ -16,6 +16,8 @@
 #     shell rc, authorized_keys, sudoers, PAM, preload, hooks, SUID, modules
 #   * AIDE: resumable lock-aware refresh, volatile-path exclusions, first
 #     baseline no longer silently missing on AIDE 0.19
+#   * Section 21: --boot-lockdown skips lockdown while unsigned modules are
+#     loaded (asks interactively; never with -y)
 #   * Section 15 (server): /proc hidepid; 25 (opt-in): outbound default-deny;
 #     26: boot chain & disk encryption report + --audit checks
 #   * Tests: systemd container stage, bats unit tests
@@ -2422,6 +2424,10 @@ EOF
 # Installed apps/runtimes under app/ and runtime/ stay monitored.
 !/var/lib/flatpak/(repo|appstream|[.]removed)(/|$)
 !/(root|home/[^/]+)/[.]local/share/flatpak/(repo|appstream|[.]removed)(/|$)
+
+# AppStream software-catalog caches, regenerated from the package lists on every refresh
+!/var/lib/(swcatalog|app-info)(/|$)
+!/var/cache/(swcatalog|app-info)(/|$)
 EOF
         if [[ $DRY_RUN -eq 0 && ! -e $aide_d/91_starhard_local ]]; then
             record_rm "$aide_d/91_starhard_local"
@@ -3628,8 +3634,23 @@ else
             if [[ "${a:-0}" -gt 5000 || "${r:-0}" -gt 5000 ]]; then
                 # Thousands of entries a day is churn in volatile paths (caches, downloads, temp),
                 # not a stale baseline: a rebuild alone brings it straight back. Show where it comes from.
-                bad "Daily AIDE report is noise (added ${a:-0}, removed ${r:-0}, changed ${c:-0}) — busiest directories:"
-                aide_entries "$aidelog" | cut -f3 | cut -d/ -f1-4 | sort | uniq -c | sort -rn | head -6 \
+                # A report written before the exclusions changed, or with a refresh queued, says nothing
+                # about the next one: report it, but don't count it.
+                newer_rules=0
+                for xf in /etc/aide/aide.conf.d/9[01]_starhard_*; do
+                    [[ -f "$xf" && "$xf" -nt "$aidelog" ]] && newer_rules=1
+                done
+                if [[ $newer_rules -eq 1 || -e /var/lib/starhard/aide-refresh-needed ]] \
+                   || systemctl is-active -q starhard-aide-refresh.service 2>/dev/null; then
+                    note "Last AIDE report (${aage}d ago) predates the current exclusions or a pending refresh (added ${a:-0}, removed ${r:-0}, changed ${c:-0}) — the first check after the refresh is the one to read"
+                else
+                    bad "Daily AIDE report is noise (added ${a:-0}, removed ${r:-0}, changed ${c:-0}) — busiest directories:"
+                fi
+                # group by the first 3 path components (/home/<user>/.cache), 4 under /var/lib (/var/lib/flatpak/repo)
+                aide_entries "$aidelog" | cut -f3 \
+                    | awk -F/ '{ n = ($2 == "var" && $3 == "lib") ? 5 : 4
+                                 o = ""; for (i = 2; i <= n && i <= NF; i++) o = o "/" $i; print o }' \
+                    | sort | uniq -c | sort -rn | head -6 \
                     | while read -r n d; do detail "$(printf '%6s  %s' "$n" "$d")"; done
                 if [[ -f /etc/aide/aide.conf.d/90_starhard_volatile ]]; then
                     note "Exclude what churns by design in /etc/aide/aide.conf.d/91_starhard_local, then: starhard-aide-refresh"
@@ -3658,10 +3679,18 @@ else
                         elif [[ "$path" =~ ^/(usr/)?(s?bin|lib(64)?)/ || "$path" =~ ^/usr/(local/)?(s?bin|lib(64)?)/ || "$path" =~ ^/boot/ || "$path" =~ /\.ssh/ ]]; then
                             tri_bad+=("$kind ${path} — not from any package")
                         else
-                            n_gen=$((n_gen+1)); tri_gen+=("$kind ${path} (no package — local or generated file)")
+                            case "$path" in
+                                /etc/ld.so.cache)        why="rebuilt by ldconfig after library changes" ;;
+                                /etc/ssh/sshd_config)    why="written by openssh-server's installer (ucf), edited by StarHard section 6" ;;
+                                /etc/passwd-|/etc/shadow-|/etc/group-|/etc/gshadow-|/etc/subuid-|/etc/subgid-)
+                                                         why="backup copy written by shadow tools" ;;
+                                /etc/ssh/ssh_known_hosts|/etc/ssh/moduli) why="local or generated file" ;;
+                                *)                       why="no package — local or generated file" ;;
+                            esac
+                            n_gen=$((n_gen+1)); tri_gen+=("$kind ${path} ($why)")
                         fi ;;
                 esac
-            done < <(aide_entries "$aidelog" | awk -F'\t' -v re="$SENSITIVE_RE" '$3 ~ re')
+            done < <(aide_entries "$aidelog" | SRE="$SENSITIVE_RE" awk -F'\t' '$3 ~ ENVIRON["SRE"]')
             if [[ ${#tri_bad[@]} -gt 0 ]]; then
                 bad "Sensitive files changed that no package explains:"
                 for l in "${tri_bad[@]:0:10}"; do detail "$l"; done
@@ -3763,6 +3792,8 @@ if command -v ausearch >/dev/null 2>&1 && systemctl is-active -q auditd 2>/dev/n
     fi
     mapfile -t tam_ev < <(acsv log_tamper | while IFS=$'\t' read -r act obj how; do
         [[ "$obj" =~ ^/var/log/(audit/|journal/|auth\.log|secure|wtmp|btmp|lastlog|faillog|sudo\.log|syslog|messages|aide/) ]] || continue
+        # SQLite rollback/WAL files beside wtmp.db and lastlog2.db come and go with every login
+        [[ "$obj" =~ \.db-(journal|wal|shm)$ ]] && continue
         [[ "$(basename "$how")" =~ ^(logrotate|systemd-journald|auditd|$pkgmgr_re) ]] && continue
         printf '%s by %s\n' "$obj" "$how"
     done | sort | uniq -c | sed 's/^ *//')
@@ -3974,12 +4005,19 @@ if command -v ss >/dev/null 2>&1; then
             else bad "NEW reachable service: $k from ${reach[$k]} — expected? starhard-status --accept-listeners"; fi
             u="${unitof[$k]:-}"
             if [[ -n "$u" ]] && command -v systemd-analyze >/dev/null 2>&1; then
-                sc="$(systemd-analyze security --no-pager "$u" 2>/dev/null | awk '/Overall exposure level/ {print $(NF-1), $NF}' | tr -cd '[:alnum:]. ')"
-                [[ "$sc" == *UNSAFE* || "$sc" == *EXPOSED* ]] && detail "$u sandboxing: ${sc% *}/10 ${sc##* } — tighten with StarHard.sh --sandbox-services"
+                sc="$(systemd-analyze security --no-pager "$u" 2>/dev/null \
+                      | awk '/Overall exposure level/ { for (i = 1; i <= NF; i++) { if ($i ~ /^[0-9]+([.][0-9]+)?$/) n = $i; if ($i ~ /^[A-Z]+$/) w = $i }
+                                                       print n, w }')"
+                [[ "$sc" == *UNSAFE* || "$sc" == *EXPOSED* ]] && detail "$u sandboxing: ${sc% *}/10 ${sc##* } (10 = no sandboxing) — tighten with StarHard.sh --sandbox-services"
             fi
         done < <(printf '%s\n' "${!reach[@]}" | sort)
     fi
-    [[ ${#on_if[@]} -gt 0 ]] && detail "Allowed on one interface only: ${on_if[*]}"
+    if [[ ${#on_if[@]} -gt 0 ]]; then
+        # "udp/123 ntpd via tailscale0" → grouped per interface, duplicates (IPv4 + IPv6) merged
+        printf '%s\n' "${on_if[@]}" | sort -u | awk '{ ifc = $NF; sub(/ via [^ ]+$/, ""); l[ifc] = l[ifc] (l[ifc] ? ", " : "") $0 }
+                                                  END { for (i in l) print i "\t" l[i] }' \
+            | while IFS=$'\t' read -r ifc lst; do detail "Firewall allows on $ifc only: $lst"; done
+    fi
     [[ ${#blocked[@]} -gt 0 ]] && ok "Listening on the LAN but blocked by the firewall: $(printf '%s, ' "${blocked[@]}" | sed 's/, $//')"
     [[ ${#tail_only[@]} -gt 0 ]] && detail "Tailnet only: $(printf '%s, ' "${tail_only[@]}" | sed 's/, $//')"
 fi
@@ -4025,7 +4063,15 @@ if [[ -d /sys/firmware/efi ]]; then
     else note "Secure Boot state unknown"; fi
     lk="$(cat /sys/kernel/security/lockdown 2>/dev/null)"
     if [[ "$lk" == *"[integrity]"* || "$lk" == *"[confidentiality]"* ]]; then ok "Kernel lockdown: $(grep -o '\[[a-z]*\]' <<< "$lk" | tr -d '[]')"
-    elif [[ -n "$lk" ]]; then note "Kernel lockdown off — root can modify the running kernel (on with Secure Boot, or boot parameter lockdown=integrity: StarHard.sh --boot-lockdown)"; fi
+    elif [[ -n "$lk" ]]; then
+        # lockdown refuses unsigned modules: with one loaded (taint E), turning it on breaks that driver
+        tn="$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)"
+        if (( ${tn:-0} & 8192 )); then
+            note "Kernel lockdown off — but an unsigned module is loaded (see Kernel modules): lockdown would refuse it at boot. Sign it with a MOK key first, then StarHard.sh --boot-lockdown"
+        else
+            note "Kernel lockdown off — root can modify the running kernel (on with Secure Boot, or boot parameter lockdown=integrity: StarHard.sh --boot-lockdown)"
+        fi
+    fi
 else
     note "Legacy BIOS boot — Secure Boot is not available"
 fi
@@ -5032,8 +5078,30 @@ bp_missing() {
     echo "${out# }"
 }
 
+unsigned_modules() {
+    # Loaded modules the kernel tainted as unsigned (E): lockdown=integrity refuses them at boot.
+    local m t
+    for m in /sys/module/*/taint; do
+        t="$(cat "$m" 2>/dev/null)"
+        [[ "$t" == *E* ]] && basename "$(dirname "$m")"
+    done
+    return 0
+}
+
 sec_bootparams() {
-    local params missing
+    local params missing unsigned
+    if [[ $BOOT_LOCKDOWN -eq 1 ]]; then
+        unsigned="$(unsigned_modules | tr '\n' ' ')"
+        if [[ -n "$unsigned" ]]; then
+            warn "lockdown=integrity will refuse these loaded, unsigned modules at the next boot: ${unsigned% }"
+            warn "Sign them with a MOK key (DKMS: /var/lib/dkms/mok.pub + mokutil --import) before enabling lockdown"
+            # never on -y: an unattended run must not cost the machine its Wi-Fi or GPU driver
+            if [[ $ASSUME_YES -eq 1 ]] || ! ask "Add lockdown=integrity anyway (those drivers stop working)?"; then
+                BOOT_LOCKDOWN=0
+                info "lockdown=integrity left out; the other boot parameters still apply"
+            fi
+        fi
+    fi
     params="$(boot_param_list)"
     info "Parameters: $params"
     if [[ $IS_PI -eq 1 ]]; then

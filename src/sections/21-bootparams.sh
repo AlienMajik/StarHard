@@ -12,8 +12,30 @@ bp_missing() {
     echo "${out# }"
 }
 
+unsigned_modules() {
+    # Loaded modules the kernel tainted as unsigned (E): lockdown=integrity refuses them at boot.
+    local m t
+    for m in /sys/module/*/taint; do
+        t="$(cat "$m" 2>/dev/null)"
+        [[ "$t" == *E* ]] && basename "$(dirname "$m")"
+    done
+    return 0
+}
+
 sec_bootparams() {
-    local params missing
+    local params missing unsigned
+    if [[ $BOOT_LOCKDOWN -eq 1 ]]; then
+        unsigned="$(unsigned_modules | tr '\n' ' ')"
+        if [[ -n "$unsigned" ]]; then
+            warn "lockdown=integrity will refuse these loaded, unsigned modules at the next boot: ${unsigned% }"
+            warn "Sign them with a MOK key (DKMS: /var/lib/dkms/mok.pub + mokutil --import) before enabling lockdown"
+            # never on -y: an unattended run must not cost the machine its Wi-Fi or GPU driver
+            if [[ $ASSUME_YES -eq 1 ]] || ! ask "Add lockdown=integrity anyway (those drivers stop working)?"; then
+                BOOT_LOCKDOWN=0
+                info "lockdown=integrity left out; the other boot parameters still apply"
+            fi
+        fi
+    fi
     params="$(boot_param_list)"
     info "Parameters: $params"
     if [[ $IS_PI -eq 1 ]]; then

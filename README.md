@@ -466,6 +466,7 @@ The container tests run a dry-run (must change nothing), an apply, the helpers, 
 - `starhard-scan --persist`: daily persistence sweep with triage, `--persist-ack`; StarHard.sh sweeps before its run and re-baselines after
 - AIDE: refresh resumes after an interrupted run (it used to drop the refresh for good), shares Debian's `dailyaidecheck` lock, never promotes a leftover database; volatile paths (caches, Downloads, browser storage, `/tmp`, flatpak objects) excluded via `aide.conf.d/90_starhard_volatile`, your own in `91_starhard_local`; the first baseline no longer fails silently on AIDE 0.19
 - Section 15 (server): `/proc` `hidepid` with a `proc` group for logind and polkit
+- Section 21: `--boot-lockdown` leaves `lockdown=integrity` out while unsigned modules (DKMS Wi-Fi/GPU drivers) are loaded, unless you confirm interactively; never on `-y`
 - Section 25 (opt-in): outbound default-deny for ufw
 - Section 26: boot chain & disk encryption report, plus `--audit` checks; `--audit` also checks section 1 tools and an active GRUB password
 - Built from `src/` (one file per section); `docs/CHECKS.md` generated from the audit checks and `docs/controls.tsv` (CIS chapters, ATT&CK techniques)
