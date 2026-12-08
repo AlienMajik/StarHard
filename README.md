@@ -2,7 +2,7 @@
 
 A universal Linux hardening script. One command applies a broad set of security best practices — kernel hardening, authentication policy, firewall, intrusion prevention, malware and rootkit scanning, file-integrity monitoring, USB device control, audit logging and system cleanup — on any major Linux distribution, then installs a one-command status digest so you can see at a glance whether anything is wrong. Designed to raise your [Lynis](https://cisofy.com/lynis/) hardening score significantly while staying safe for daily-use systems, Raspberry Pis and home servers.
 
-**Current version: 1.3**
+**Current version: 1.4**
 
 ---
 
@@ -42,7 +42,7 @@ Architectures: x86_64 and aarch64 (Raspberry Pi 4/5, other ARM boards). StarHard
 
 **You only need `StarHard.sh`.** It is self-contained and writes the helper commands into `/usr/local/sbin/` itself: section 11 installs `starhard-scan`, `starhard-status` and `starhard-notify`, section 10 installs `starhard-aide-check` and `starhard-aide-refresh`, section 20 installs `starhard-usb-allow`. Re-running those sections updates them.
 
-The repository also ships `starhard-status`, `starhard-scan` and `starhard-notify` as standalone files. They are the source of what the script writes (`tools/embed.sh` copies them in; CI fails if they drift), provided so you can update one helper without re-running a section:
+The repository also ships `starhard-status`, `starhard-scan` and `starhard-notify` as standalone files. They are the source of what the script writes (`tools/build.sh` embeds them while building `StarHard.sh` from `src/`; CI fails if they drift), provided so you can update one helper without re-running a section:
 
 ```bash
 sudo install -m 755 starhard-status starhard-scan starhard-notify /usr/local/sbin/
@@ -112,7 +112,12 @@ Opt-in hardening (off unless asked for):
   --docker-harden       Section 23: Docker daemon.json hardening
   --secure-dns <p>      Section 24: DNS-over-TLS via systemd-resolved (quad9 or cloudflare)
   --secure-time         Section 24: authenticated time (NTS) via chrony
+  --egress-filter       Section 25: outbound default-deny (ufw) — DNS, DoT, NTP, HTTP(S), DHCP
+                        and Tailscale stay open; meant for servers
+  --egress-allow <l>    Section 25: extra outbound ports, e.g. 22/tcp,993/tcp,51820/udp
 ```
+
+Section 26 (boot chain & disk encryption) always runs, and only reports: Secure Boot, kernel lockdown, whether `/`, `/home`, `/var` and swap are on LUKS (and LUKS2/argon2 rather than LUKS1/PBKDF2), grub.cfg permissions. StarHard never changes firmware, Secure Boot or disk encryption — a mistake there leaves a machine unbootable.
 
 **Options are remembered.** A real run stores its profile, IPS choice and opt-ins in `/etc/starhard/config`; later runs and `--audit` default to them, and flags override them. Each opt-in has a `--no-…` form (`--no-boot-lockdown`, `--no-sandbox-services`, …) that stops applying and auditing it.
 
@@ -188,6 +193,7 @@ sudo starhard-status            # last 7 days
 sudo starhard-status --days 30
 sudo starhard-status --json     # one JSON object: {"issues": N, "items": [{"level","section","message"}, ...]}
 sudo starhard-status --quiet    # no output, exit code only
+sudo starhard-status --accept-listeners   # the services reachable now are expected (network baseline)
 ```
 
 Exit code: `0` nothing needs attention, `1` at least one `!!` item, `2` usage error — so it drops straight into monitoring (`starhard-status --quiet || alert`).
@@ -196,13 +202,26 @@ One screen, `OK` / `--` / `!!` per line, ending in *Nothing needs attention* or 
 
 - **System** — reboot required, failed services (ignore list: `/etc/starhard/ignore-units`)
 - **Updates** — pending security updates, last unattended-upgrade, Pi-hole version
+- **StarHard jobs** — each timer (weekly scan, daily persistence sweep, alerting, AIDE check) judged by what systemd recorded: when it last ran and whether it succeeded. A job that stops running or starts failing is flagged — not inferred from a log file that happens to exist
 - **Malware scan** — last `starhard-scan`: ClamAV hits (with file + signature), unhide results, package-integrity changes, signature age; "scan in progress" / "skipped (low memory)" when applicable
-- **File integrity (AIDE)** — last check summary, changes in sensitive paths (`/etc/passwd`, `/etc/ssh`, `/usr/bin`…), stale-baseline detection with the rebuild command
-- **Audit trail** — event counts per key (identity, sudoers, modules, boot config, preload, input devices…) with the exact `ausearch` command to drill in; failed logins
+- **File integrity (AIDE)** — last check summary; every changed or added file in a sensitive path (`/etc/passwd`, `/etc/ssh`, PAM, `/usr/bin`, `/boot`…) checked against its package: byte-identical means an upgrade changed it (`OK`), different from the package or a binary no package owns is `!!`; when the daily report is flooded, the busiest directories and where to exclude them
+- **Persistence** — the daily sweep's unexplained changes (see below)
+- **Audit trail** — event counts per key with the exact `ausearch` command to drill in; failed logins; and alerts for the events that matter on their own: library-preload configuration written outside the package manager, security logs (`/var/log/audit`, the journal, `auth.log`, `wtmp`…) deleted by hand, kernel modules loaded by anything other than `modprobe`/udev
+- **Kernel modules** — kernel taint decoded; every tainting module traced to a package or a DKMS build, anything else `!!`
 - **Keylogger indicators** — `/etc/ld.so.preload` and system-wide `LD_PRELOAD`; every process holding `/dev/input/*` (expected compositors `OK`, unknown `--`, anything from `/tmp`, `/home`, `/dev/shm` or a deleted binary `!!`); X11-session warning
 - **USB devices** — attached devices with vendor:product and HID / NET / BT / STORAGE tags, blocked devices with the allow command, HID/NET devices allowed but not in the original policy, the week's attach/block events
-- **Intrusion prevention** — CrowdSec/fail2ban state, active bans, bouncer registered, warns if both are running; firewall state
+- **Network exposure** — every listening socket, sorted into tailnet-only, blocked by the firewall, and actually reachable (ufw, firewalld or StarHard's nftables rules are read to decide). Reachable services are remembered; a new one is `!!` until you accept it with `--accept-listeners`. Exposed services with a poor `systemd-analyze security` score are named. Docker-published ports, which bypass the host firewall, are `!!`
+- **Intrusion prevention** — CrowdSec/fail2ban state, active bans, bouncer registered, warns if both are running; firewall state; outbound default-deny when section 25 is on
+- **Boot chain & disk encryption** — Secure Boot, kernel lockdown, LUKS on `/` `/home` `/var` and swap (LUKS1/PBKDF2 flagged), GRUB password and grub.cfg permissions, pending firmware updates (`fwupdmgr`), platform security level (HSI)
 - **Lynis** — last hardening index
+
+**Findings you have decided to live with** (Secure Boot off because of DKMS drivers, an unencrypted server in a locked rack) go in `/etc/starhard/status-accept`, one regular expression per line. A matching `!!` item is shown as `-- … (accepted)` and no longer counts toward the exit code or alerts:
+
+```
+# /etc/starhard/status-accept
+Secure Boot is OFF
+^/ is NOT encrypted
+```
 
 Everything else runs on its own: ClamAV signatures every few hours, AIDE nightly, the full scan weekly, security updates daily, `starhard-notify` daily.
 
@@ -253,6 +272,21 @@ done in 18m22s  •  sudo starhard-status for the digest
 ```
 
 The ClamAV bar shows files done/total, throughput and elapsed time, and a red `N FOUND` counter appears the moment anything matches. Under the weekly timer (no terminal) it prints nothing and writes the same log `starhard-status` reads. `--quiet` forces that from a terminal.
+
+### Persistence sweep — `starhard-scan --persist`
+
+Runs daily (`starhard-persist.timer`). It snapshots every place malware usually survives a reboot and reports what changed since the day before:
+
+systemd units, drop-ins and generators (system and per-user) · cron, anacron and `at` jobs · XDG autostart (system and per-user) · shell start-up files (`/etc/profile.d`, `~/.bashrc`, `~/.zshrc`, …) · `authorized_keys` · sshd configuration · sudoers · PAM configuration **and** PAM module files · `ld.so.preload` / `ld.so.conf.d` · udev rules · `rc.local` / `init.d` · package-manager, NetworkManager, network, motd, X session and polkit hooks · module loading configuration · `/usr/local/bin`, `~/.local/bin` · every SUID/SGID file on local filesystems · the file behind every loaded kernel module
+
+Each change is triaged: identical to what its package ships, a packaged unit being enabled, a unit masked, or a DKMS-built module is explained; anything else — a new cron job, an autostart entry, a key, a unit linked to a file outside the system's unit directories, a SUID file or PAM module no package owns or that differs from its package — is shown by `starhard-status` as `!!`.
+
+```bash
+sudo starhard-scan --persist       # run it now
+sudo starhard-scan --persist-ack   # you have reviewed what is reported: stop flagging it
+```
+
+StarHard.sh runs a sweep before it changes anything and re-baselines afterwards, so its own files never show up as findings while anything that changed before the run still does.
 
 ### What it deliberately does NOT do
 
@@ -393,18 +427,49 @@ Logs: `/var/log/starhard/` (`starhard-<ts>.log` per run, `scan-<date>.log`, `aid
 ## Development
 
 ```bash
+make build     # rebuild StarHard.sh from src/ and the helpers (after editing either)
+make docs      # regenerate docs/CHECKS.md
 make lint      # bash -n + ShellCheck
+make unit      # bats unit tests (tests/unit/): parsers, persistence diff and verdicts, AIDE refresh
 make test      # tests/run-matrix.sh: one container per distro family
-make embed     # after editing starhard-scan / -status / -notify: copy them into StarHard.sh
+make systemd   # tests/run-systemd.sh: a container booted with systemd
 make check     # everything CI runs
 make release   # dist/ + SHA256SUMS, signed with MINISIGN_KEY=... or GPG_KEY=...
 ```
 
-The container tests run a dry-run (must change nothing), an apply, the helpers, `--audit`, a second apply (must change nothing — idempotency), a real pam_faillock lockout on Debian/Ubuntu, and `--rollback original` (must restore the files) on Debian, Ubuntu, Fedora, Rocky, openSUSE, Arch and Alpine. Containers have no systemd or kernel access, so timers, auditd, USBGuard, firewalld and sections 22/24 are exercised only on their skip paths there — test those on a VM before a release.
+**Layout.** `StarHard.sh` is the single file users download, but it is built — do not edit it directly:
+
+| Path | Contents |
+|---|---|
+| `src/00-header.sh` … `src/40-audit.sh` | header and globals, helpers, options, platform detection, the `--audit` framework and its checks |
+| `src/sections/NN-name.sh` | one file per section |
+| `src/90-run.sh` | config saving, dispatch, summary |
+| `src/ORDER` | the build order (a source file missing from it fails the build) |
+| `starhard-scan`, `starhard-status`, `starhard-notify` | the helpers; the build embeds them into section 11 |
+| `docs/controls.tsv` | per section: what it covers, CIS Benchmark chapter, MITRE ATT&CK techniques |
+| `docs/CHECKS.md` | generated from the two above and the `chk` lines — every `--audit` check, by section |
+
+`make check` fails if `StarHard.sh` or `docs/CHECKS.md` is stale.
+
+The helpers keep their parsers above a library marker, so the unit tests source them (`STARHARD_STATUS_LIB=1`, `STARHARD_SCAN_LIB=1`) and call the functions directly. `pkg_verify` exists in both `starhard-status` and `starhard-scan`; a unit test fails if the two copies differ.
+
+The container tests run a dry-run (must change nothing), an apply, the helpers, `--audit`, a second apply (must change nothing — idempotency), a real pam_faillock lockout on Debian/Ubuntu, and `--rollback original` (must restore the files) on Debian, Ubuntu, Fedora, Rocky, openSUSE, Arch and Alpine. Containers have no systemd or kernel access, so there timers, auditd, USBGuard, firewalld and sections 22/24 take their skip paths.
+
+`make systemd` covers the systemd side: it boots a Debian container with systemd as PID 1, applies sections 10 and 11, and checks that the timers and the AIDE refresh trigger are armed; that the volatile-path rules exclude churn but still watch persistence spots; that an AIDE refresh **stopped mid-scan** keeps the old baseline, puts its flag back and releases the lock; that a stale `aide.db.new` is never promoted; that a planted cron job and autostart entry are reported by the persistence sweep and cleared by `--persist-ack`; and that a failing job is flagged by `starhard-status`. auditd, USBGuard and firewall activation still need a VM.
 
 ---
 
 ## Changelog
+
+**1.4**
+- `starhard-status`: job health from systemd's own record; AIDE changes triaged against their packages (the old check never saw *changed* files, only added ones); persistence results; audit-event alerts (preload, log deletion, odd module loaders); kernel taint traced to package or DKMS; network exposure (listeners vs. firewall rules, new reachable services); boot chain & disk encryption; `/etc/starhard/status-accept`
+- `starhard-scan --persist`: daily persistence sweep with triage, `--persist-ack`; StarHard.sh sweeps before its run and re-baselines after
+- AIDE: refresh resumes after an interrupted run (it used to drop the refresh for good), shares Debian's `dailyaidecheck` lock, never promotes a leftover database; volatile paths (caches, Downloads, browser storage, `/tmp`, flatpak objects) excluded via `aide.conf.d/90_starhard_volatile`, your own in `91_starhard_local`; the first baseline no longer fails silently on AIDE 0.19
+- Section 15 (server): `/proc` `hidepid` with a `proc` group for logind and polkit
+- Section 25 (opt-in): outbound default-deny for ufw
+- Section 26: boot chain & disk encryption report, plus `--audit` checks; `--audit` also checks section 1 tools and an active GRUB password
+- Built from `src/` (one file per section); `docs/CHECKS.md` generated from the audit checks and `docs/controls.tsv` (CIS chapters, ATT&CK techniques)
+- Tests: systemd container stage, bats unit tests
 
 **1.3**
 - SSH drop-in renamed `00-starhard.conf` (read first, so cloud-init can't override it); effective config verified with `sshd -T`; `AllowUsers` keeps the login user behind a root shell

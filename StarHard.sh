@@ -1,8 +1,24 @@
 #!/usr/bin/env bash
 #===============================================================================
-# StarHard.sh  v1.3
+# StarHard.sh  v1.4
 # Universal Linux hardening script (Debian/Ubuntu/Parrot/Kali, RHEL/Fedora/
 # Rocky/Alma, openSUSE, Arch, Alpine).
+#
+# Built from src/ by tools/build.sh — edit the files under src/, not this one.
+#
+# v1.4 changes:
+#   * starhard-status: job health from systemd's own record (last run, result);
+#     AIDE changes triaged against packages; persistence sweep results;
+#     audit-event alerts (preload, log deletion, odd module loaders); kernel
+#     taint traced to package/DKMS; network exposure (listeners vs firewall,
+#     new reachable services); boot chain & disk encryption; accept-list
+#   * starhard-scan --persist: daily snapshot/diff of autostart, cron, units,
+#     shell rc, authorized_keys, sudoers, PAM, preload, hooks, SUID, modules
+#   * AIDE: resumable lock-aware refresh, volatile-path exclusions, first
+#     baseline no longer silently missing on AIDE 0.19
+#   * Section 15 (server): /proc hidepid; 25 (opt-in): outbound default-deny;
+#     26: boot chain & disk encryption report + --audit checks
+#   * Tests: systemd container stage, bats unit tests
 #
 # v1.3 changes:
 #   * SSH drop-in renamed 00-starhard.conf so it is read before cloud-init's
@@ -959,6 +975,9 @@ luks_kdf_strong() {
     [[ -n "$d" ]] || return 1
     cryptsetup luksDump "$d" 2>/dev/null | grep -q '^Version:[[:space:]]*2' && ! cryptsetup luksDump "$d" 2>/dev/null | grep -q 'PBKDF:[[:space:]]*pbkdf2'
 }
+security_tools_present() { command -v aide && command -v auditctl && command -v lynis; } >/dev/null 2>&1
+grub_password_configured() { grep -qs 'password_pbkdf2' /etc/grub.d/40_custom || [[ -s /boot/grub2/user.cfg ]]; }
+grub_password_active() { grep -qs 'password_pbkdf2' /boot/grub/grub.cfg /boot/grub2/grub.cfg || [[ -s /boot/grub2/user.cfg ]]; }
 grub_cfg_private() {
     local g
     for g in /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
@@ -971,6 +990,7 @@ do_audit() {
     echo "==============================================================="
     echo "  StarHard v$VERSION — AUDIT (profile: $PROFILE). Nothing will change."
     echo "==============================================================="
+    chk 1  "core security tools installed (AIDE, auditd, Lynis)" security_tools_present
     chk 2  "sysctl hardening file present"            test -f /etc/sysctl.d/99-hardening.conf
     local k v _eq
     while read -r k _eq v; do
@@ -1064,6 +1084,9 @@ do_audit() {
     has_systemd && \
     chk 11 "daily starhard-notify timer active"       svc_active starhard-notify.timer
     chk 12 "automatic security updates configured"    autoupd_cfg
+    if grub_password_configured; then
+        chk 17 "GRUB password (set by section 17) is in the generated grub.cfg" grub_password_active
+    fi
     chk 13 "/etc/shadow not other-readable"           not_other_readable /etc/shadow
     chk 13 "/etc/gshadow not other-readable"          not_other_readable /etc/gshadow
     chk 13 "login banner present"                     grep -q 'AUTHORIZED USE ONLY' /etc/issue
