@@ -8,7 +8,7 @@
 # Without a key the checksums are still written, and the script says the release is unsigned.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tools/embed.sh --check
+tools/build.sh --check
 ver="$(sed -n 's/^VERSION="\(.*\)"/\1/p' StarHard.sh)"
 [[ -n "$ver" ]] || { echo "release: could not read VERSION from StarHard.sh" >&2; exit 1; }
 grep -q "^\*\*Current version: $ver\*\*" README.md || { echo "release: README.md does not say 'Current version: $ver'" >&2; exit 1; }

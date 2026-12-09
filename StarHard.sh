@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 #===============================================================================
-# StarHard.sh  v1.3
+# StarHard.sh  v1.4
 # Universal Linux hardening script (Debian/Ubuntu/Parrot/Kali, RHEL/Fedora/
 # Rocky/Alma, openSUSE, Arch, Alpine).
+#
+# Built from src/ by tools/build.sh — edit the files under src/, not this one.
+#
+# v1.4 changes:
+#   * starhard-status: job health from systemd's own record (last run, result);
+#     AIDE changes triaged against packages; persistence sweep results;
+#     audit-event alerts (preload, log deletion, odd module loaders); kernel
+#     taint traced to package/DKMS; network exposure (listeners vs firewall,
+#     new reachable services); boot chain & disk encryption; accept-list
+#   * starhard-scan --persist: daily snapshot/diff of autostart, cron, units,
+#     shell rc, authorized_keys, sudoers, PAM, preload, hooks, SUID, modules
+#   * AIDE: resumable lock-aware refresh, volatile-path exclusions, first
+#     baseline no longer silently missing on AIDE 0.19
+#   * Section 21: --boot-lockdown skips lockdown while unsigned modules are
+#     loaded (asks interactively; never with -y)
+#   * Section 15 (server): /proc hidepid; 25 (opt-in): outbound default-deny;
+#     26: boot chain & disk encryption report + --audit checks
+#   * Tests: systemd container stage, bats unit tests
 #
 # v1.3 changes:
 #   * SSH drop-in renamed 00-starhard.conf so it is read before cloud-init's
@@ -24,7 +42,10 @@
 #   * --rollback original|latest|<timestamp>: the first-ever state of every file,
 #     mode, service and firewall setting is kept in /var/backups/starhard/original
 #   * auditd: delete/perm_mod rules narrowed on desktop, log retention raised;
-#     AIDE baseline refreshed automatically after package transactions;
+#     AIDE baseline refreshed automatically after package transactions
+#     (an interrupted refresh resumes after the next boot; it shares Debian's
+#     dailyaidecheck lock; volatile paths — caches, Downloads, browser
+#     storage, /tmp, flatpak objects — excluded via aide.conf.d/90_starhard_volatile);
 #     USB lock watcher is event-driven and fails closed
 #   * Opt-in sections: 21 kernel boot parameters (--boot-params), 22 systemd
 #     sandboxing for network daemons (--sandbox-services), 23 Docker daemon
@@ -105,7 +126,7 @@
 set -u
 umask 077
 
-VERSION="1.3"
+VERSION="1.4"
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="/var/backups/starhard/$TS"
 LOG_DIR="/var/log/starhard"
@@ -129,6 +150,7 @@ PI_DISABLE_WIFI=0; PI_DISABLE_BT=0
 PIHOLE_LAN=""   # "" = auto-detect from query log, 1 = force LAN rules, 0 = never
 # Opt-in sections (21-24)
 BOOT_PARAMS=0; BOOT_LOCKDOWN=0; SANDBOX=0; DOCKER_HARDEN=0; SECURE_DNS=""; SECURE_TIME=0
+EGRESS=0; EGRESS_ALLOW=""   # section 25: outbound default-deny (ufw)
 ROLLBACK_TARGET=""; CONF_LOADED=0
 # CrowdSec packagecloud signing key (primary key fingerprint). The key is downloaded, its
 # fingerprint compared with this value, and only then trusted — for this one repository.
@@ -467,6 +489,10 @@ Opt-in hardening (off unless asked for; remembered for later runs once used):
   --docker-harden       Section 23: Docker daemon.json (no-new-privileges, icc off, log limits, live-restore)
   --secure-dns <p>      Section 24: DNS-over-TLS through systemd-resolved; provider quad9 or cloudflare
   --secure-time         Section 24: authenticated time (NTS) through chrony
+  --egress-filter       Section 25: outbound default-deny (ufw); allows DNS, DoT, NTP, HTTP(S), DHCP
+                        (+ Tailscale when present). Meant for servers: on a desktop it breaks games,
+                        VPNs, mail clients and SSH out unless you list them
+  --egress-allow <l>    Section 25: extra outbound ports, e.g. 22/tcp,993/tcp,51820/udp (implies --egress-filter)
 
 Options from the last run are stored in $CONF_FILE and used as defaults; flags override them.
 Each opt-in has a --no-<name> form (e.g. --no-boot-lockdown) that stops applying and auditing it.
@@ -480,7 +506,9 @@ Sections:
    6 SSH                12 automatic updates    18 Lynis audit + report analysis
                                                19 Raspberry Pi (auto-detected)
                                                20 USB device control (USBGuard)
+                                               26 boot chain & disk encryption (report only)
   Opt-in: 21 boot parameters   22 service sandboxing   23 Docker daemon   24 secure DNS/time
+          25 outbound filtering
 EOF
     exit 0
 }
@@ -495,7 +523,8 @@ load_config() {
             IDS)        [[ "$v" =~ ^(crowdsec|fail2ban)$ ]] && IDS="$v" ;;
             PIHOLE_LAN) [[ "$v" =~ ^[01]?$ ]] && PIHOLE_LAN="$v" ;;
             SECURE_DNS) [[ "$v" =~ ^(quad9|cloudflare)?$ ]] && SECURE_DNS="$v" ;;
-            PI_DISABLE_WIFI|PI_DISABLE_BT|BOOT_PARAMS|BOOT_LOCKDOWN|SANDBOX|DOCKER_HARDEN|SECURE_TIME)
+            EGRESS_ALLOW) [[ "$v" =~ ^([0-9]+(:[0-9]+)?/(tcp|udp))?(,[0-9]+(:[0-9]+)?/(tcp|udp))*$ ]] && EGRESS_ALLOW="$v" ;;
+            PI_DISABLE_WIFI|PI_DISABLE_BT|BOOT_PARAMS|BOOT_LOCKDOWN|SANDBOX|DOCKER_HARDEN|SECURE_TIME|EGRESS)
                         [[ "$v" =~ ^[01]$ ]] && printf -v "$k" '%s' "$v" ;;
         esac
     done < "$CONF_FILE"
@@ -522,6 +551,8 @@ while [[ $# -gt 0 ]]; do
         --docker-harden)    DOCKER_HARDEN=1 ;;
         --secure-dns)       SECURE_DNS="${2:-}"; shift ;;
         --secure-time)      SECURE_TIME=1 ;;
+        --egress-filter)    EGRESS=1 ;;
+        --egress-allow)     EGRESS=1; EGRESS_ALLOW="${2:-}"; shift ;;
         # stop applying/auditing a remembered opt-in (does not undo it — use --rollback for that)
         --no-boot-params)      BOOT_PARAMS=0; BOOT_LOCKDOWN=0 ;;
         --no-boot-lockdown)    BOOT_LOCKDOWN=0 ;;
@@ -529,6 +560,7 @@ while [[ $# -gt 0 ]]; do
         --no-docker-harden)    DOCKER_HARDEN=0 ;;
         --no-secure-dns)       SECURE_DNS="" ;;
         --no-secure-time)      SECURE_TIME=0 ;;
+        --no-egress-filter)    EGRESS=0 ;;
         --rollback)         ROLLBACK_TARGET="${2:-}"; [[ -n "$ROLLBACK_TARGET" ]] || { err "--rollback needs: original, latest or a run timestamp"; exit 1; }; shift ;;
         -y|--yes)   ASSUME_YES=1 ;;
         -V|--version) echo "StarHard $VERSION"; exit 0 ;;
@@ -551,10 +583,13 @@ fi
 [[ -z "$SECTIONS" || "$SECTIONS" =~ ^[0-9,]+$ ]] || { err "--sections takes a comma list of numbers"; exit 1; }
 [[ -z "$EXCLUDE"  || "$EXCLUDE"  =~ ^[0-9,]+$ ]] || { err "--exclude takes a comma list of numbers"; exit 1; }
 [[ "$SECURE_DNS" =~ ^(quad9|cloudflare)?$ ]] || { err "--secure-dns takes quad9 or cloudflare"; exit 1; }
+[[ "$EGRESS_ALLOW" =~ ^([0-9]+(:[0-9]+)?/(tcp|udp))?(,[0-9]+(:[0-9]+)?/(tcp|udp))*$ ]] \
+    || { err "--egress-allow takes PORT/proto items separated by commas, e.g. 22/tcp,51820/udp"; exit 1; }
 # Naming an opt-in section in --sections is asking for it
 [[ ",$SECTIONS," == *",21,"* ]] && BOOT_PARAMS=1
 [[ ",$SECTIONS," == *",22,"* ]] && SANDBOX=1
 [[ ",$SECTIONS," == *",23,"* ]] && DOCKER_HARDEN=1
+[[ ",$SECTIONS," == *",25,"* ]] && EGRESS=1
 if [[ ",$SECTIONS," == *",24,"* && -z "$SECURE_DNS" && $SECURE_TIME -eq 0 ]]; then
     err "Section 24 needs --secure-dns <quad9|cloudflare> and/or --secure-time"; exit 1
 fi
@@ -914,12 +949,50 @@ autoupd_cfg() {
     esac
 }
 audit_rules_loaded() { [[ "$(auditctl -l 2>/dev/null | grep -c .)" -ge 10 ]]; }
-aide_scheduled() { [[ -f /etc/cron.daily/dailyaidecheck ]] || svc_active starhard-aide-check.timer; }
+aide_scheduled() { [[ -f /etc/cron.daily/dailyaidecheck ]] || svc_active starhard-aide-check.timer || svc_active dailyaidecheck.timer; }
+proc_hidepid_on() { findmnt -no OPTIONS /proc 2>/dev/null | grep -Eq 'hidepid=(2|invisible)'; }
+egress_deny_on() { ufw status verbose 2>/dev/null | grep -q 'deny (outgoing)'; }
+
+# Boot chain / disk encryption (section 26: reported by the apply run and checked by --audit, never changed)
+secure_boot_on() {
+    local f; f="$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -1)"
+    [[ -n "$f" && "$(od -An -t u1 -j4 -N1 "$f" 2>/dev/null | tr -d ' ')" == 1 ]]
+}
+mount_dev() { findmnt -no SOURCE "$1" 2>/dev/null | sed 's/\[.*\]$//'; }
+dev_encrypted() { [[ -b "$1" ]] && lsblk -rno TYPE -s "$1" 2>/dev/null | grep -qx crypt; }
+root_encrypted() { dev_encrypted "$(mount_dev /)"; }
+swap_encrypted() {
+    # every swap device is zram or sits on dm-crypt (no swap at all also passes)
+    local sw t _ dev
+    while read -r sw t _; do
+        [[ "$sw" == Filename || "$sw" == /dev/zram* ]] && continue
+        if [[ "$t" == file ]]; then dev="$(findmnt -no SOURCE -T "$sw" 2>/dev/null | sed 's/\[.*\]$//')"; else dev="$sw"; fi
+        dev_encrypted "$dev" || return 1
+    done < /proc/swaps
+    return 0
+}
+luks_kdf_strong() {
+    # the LUKS container under / is LUKS2 and no key slot uses PBKDF2
+    local d; d="$(lsblk -rnpo NAME,FSTYPE -s "$(mount_dev /)" 2>/dev/null | awk '$2=="crypto_LUKS" {print $1; exit}')"
+    [[ -n "$d" ]] || return 1
+    cryptsetup luksDump "$d" 2>/dev/null | grep -q '^Version:[[:space:]]*2' && ! cryptsetup luksDump "$d" 2>/dev/null | grep -q 'PBKDF:[[:space:]]*pbkdf2'
+}
+security_tools_present() { command -v aide && command -v auditctl && command -v lynis; } >/dev/null 2>&1
+grub_password_configured() { grep -qs 'password_pbkdf2' /etc/grub.d/40_custom || [[ -s /boot/grub2/user.cfg ]]; }
+grub_password_active() { grep -qs 'password_pbkdf2' /boot/grub/grub.cfg /boot/grub2/grub.cfg || [[ -s /boot/grub2/user.cfg ]]; }
+grub_cfg_private() {
+    local g
+    for g in /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
+        [[ -f "$g" ]] && { [[ "$(stat -c %a "$g")" =~ [0-7][0-7]0$ ]]; return; }
+    done
+    return 0
+}
 
 do_audit() {
     echo "==============================================================="
     echo "  StarHard v$VERSION — AUDIT (profile: $PROFILE). Nothing will change."
     echo "==============================================================="
+    chk 1  "core security tools installed (AIDE, auditd, Lynis)" security_tools_present
     chk 2  "sysctl hardening file present"            test -f /etc/sysctl.d/99-hardening.conf
     local k v _eq
     while read -r k _eq v; do
@@ -1009,8 +1082,13 @@ do_audit() {
     chk 11 "starhard-status installed"                test -x /usr/local/sbin/starhard-status
     chk 11 "starhard-notify installed"                test -x /usr/local/sbin/starhard-notify
     has_systemd && \
+    chk 11 "daily persistence sweep timer active"     svc_active starhard-persist.timer
+    has_systemd && \
     chk 11 "daily starhard-notify timer active"       svc_active starhard-notify.timer
     chk 12 "automatic security updates configured"    autoupd_cfg
+    if grub_password_configured; then
+        chk 17 "GRUB password (set by section 17) is in the generated grub.cfg" grub_password_active
+    fi
     chk 13 "/etc/shadow not other-readable"           not_other_readable /etc/shadow
     chk 13 "/etc/gshadow not other-readable"          not_other_readable /etc/gshadow
     chk 13 "login banner present"                     grep -q 'AUTHORIZED USE ONLY' /etc/issue
@@ -1031,6 +1109,8 @@ do_audit() {
     fi
     if [[ "$PROFILE" == "server" ]]; then
         chk 15 "/tmp mounted noexec (server)"         mount_has_opt /tmp noexec
+        has_systemd && \
+        chk 15 "/proc hides other users' processes (hidepid, server)" proc_hidepid_on
         chk 15 "avahi not running (server)"           bash -c '! systemctl is-active -q avahi-daemon 2>/dev/null'
     fi
     if [[ $IS_PI -eq 1 ]]; then
@@ -1068,6 +1148,21 @@ do_audit() {
     if [[ -n "$SECURE_DNS" ]]; then
         chk 24 "systemd-resolved DNS-over-TLS configured" grep -Eqs '^DNSOverTLS=(yes|opportunistic)' /etc/systemd/resolved.conf.d/50-starhard.conf
     fi
+    if [[ $EGRESS -eq 1 ]] && command -v ufw >/dev/null 2>&1; then
+        chk 25 "outbound default-deny active (ufw)"   egress_deny_on
+        chk 25 "outbound DNS allowed"                 bash -c 'ufw status 2>/dev/null | grep -Eq "^53(/udp)? +ALLOW OUT"'
+    fi
+    # Boot chain and disk encryption: StarHard reports these, it does not change them
+    if [[ -d /sys/firmware/efi ]]; then
+        chk 26 "Secure Boot enabled"                  secure_boot_on
+    fi
+    if [[ -b "$(mount_dev /)" ]]; then
+        chk 26 "root filesystem on an encrypted (LUKS) device" root_encrypted
+        root_encrypted && command -v cryptsetup >/dev/null 2>&1 && \
+        chk 26 "LUKS2 with argon2 key derivation (no PBKDF2 key slot)" luks_kdf_strong
+        chk 26 "swap encrypted, zram or absent"       swap_encrypted
+    fi
+    chk 26 "grub.cfg not readable by other users"     grub_cfg_private
     if [[ $SECURE_TIME -eq 1 ]]; then
         chk 24 "chrony has NTS time sources"          bash -c 'grep -rqsE "^(server|pool) .* nts" /etc/chrony /etc/chrony.conf /etc/chrony.d'
     fi
@@ -2244,18 +2339,22 @@ sec_aide() {
     command -v aide >/dev/null 2>&1 || { info "AIDE not installed — skipping"; return 0; }
     if [[ $DRY_RUN -eq 0 && ! -f /var/lib/aide/aide.db && ! -f /var/lib/aide/aide.db.gz ]]; then
         info "Building AIDE baseline (can take several minutes)"
-        if command -v aideinit >/dev/null 2>&1; then
-            aideinit --yes --force >> "$LOG_FILE" 2>&1 || aide --init >> "$LOG_FILE" 2>&1 || true
-        elif [[ -f /etc/aide/aide.conf ]]; then
-            aide --init -c /etc/aide/aide.conf >> "$LOG_FILE" 2>&1 || true
-        else
-            aide --init >> "$LOG_FILE" 2>&1 || true
+        local aide_cfg=() ext
+        [[ -f /etc/aide/aide.conf ]] && aide_cfg=(-c /etc/aide/aide.conf)
+        # aideinit drops to the _aide user, which fails where capabilities cannot be set (containers);
+        # then build it directly — AIDE 0.19 has no built-in config path, so always pass the config.
+        if ! { command -v aideinit >/dev/null 2>&1 && aideinit --yes --force >> "$LOG_FILE" 2>&1; }; then
+            aide --init "${aide_cfg[@]}" >> "$LOG_FILE" 2>&1
         fi
-        local ext
         for ext in "" ".gz"; do
             [[ -f "/var/lib/aide/aide.db.new$ext" ]] && mv "/var/lib/aide/aide.db.new$ext" "/var/lib/aide/aide.db$ext"
         done
-        log "AIDE baseline created"
+        if [[ -f /var/lib/aide/aide.db || -f /var/lib/aide/aide.db.gz ]]; then
+            id _aide >/dev/null 2>&1 && chown _aide:_aide /var/lib/aide/aide.db* 2>/dev/null
+            log "AIDE baseline created"
+        else
+            err "AIDE baseline was NOT created — see $LOG_FILE (re-run section 10, or: aide --init ${aide_cfg[*]})"
+        fi
     else
         info "AIDE database already exists or dry-run — skipping init"
     fi
@@ -2282,6 +2381,71 @@ EOF
         write_timer starhard-aide-check "StarHard daily AIDE integrity check" daily /usr/local/sbin/starhard-aide-check
     fi
 
+    # Volatile paths. Debian's aide.conf.d ends with `/ 0 Full` (99_aide_root): every cache, download
+    # and temp file on the box is in the baseline, so each daily report lists tens of thousands of
+    # added/removed entries and the few that matter drown. Only places that churn by design are
+    # dropped; persistence spots stay monitored (dotfiles, ~/.ssh, ~/.config/autostart,
+    # ~/.config/systemd, ~/.local/bin, browser Extensions, agent plugins/skills/settings).
+    # Paths use [.] instead of \. so the rules read the same under every AIDE escaping convention.
+    local aide_d=/etc/aide/aide.conf.d
+    if [[ -d $aide_d ]] && grep -qE "^@@x?_?include[[:space:]]+$aide_d" /etc/aide/aide.conf 2>/dev/null; then
+        local vol_old=""
+        [[ -f $aide_d/90_starhard_volatile ]] && vol_old="$(cat "$aide_d/90_starhard_volatile")"
+        write_file "$aide_d/90_starhard_volatile" 644 <<'EOF'
+# StarHard: paths that change constantly by design — kept out of the AIDE baseline.
+# Managed by StarHard.sh (overwritten on re-run). Your own additions: 91_starhard_local
+# Test a path with:  aide -c /etc/aide/aide.conf -p f:/some/path
+
+# per-user caches, downloads, trash (ClamAV scans ~/Downloads weekly)
+!/(root|home/[^/]+)/[.]cache(/|$)
+!/(root|home/[^/]+)/Downloads(/|$)
+!/(root|home/[^/]+)/[.]local/share/Trash(/|$)
+!/(root|home/[^/]+)/[.]npm/_(cacache|logs|npx)(/|$)
+!/(root|home/[^/]+)/[.]cargo/registry(/|$)
+!/(root|home/[^/]+)/go/pkg/mod(/|$)
+
+# Chromium/Electron profile storage (Brave, Chrome, Chromium, Edge, Vivaldi, VS Code, Electron apps).
+# Extensions/, Preferences and the rest of the profile stay monitored.
+!/(root|home/[^/]+)/[.]config/.+/(Cache|Code.Cache|GPUCache|DawnCache|DawnGraphiteCache|DawnWebGPUCache|ShaderCache|GrShaderCache|GraphiteDawnCache|IndexedDB|Local.Storage|Session.Storage|Service.Worker|Sessions|Sessions_Encrypted|blob_storage|shared_proto_db|WebStorage|File.System|Crashpad|Crash.Reports|component_crx_cache|Safe.Browsing|Site.Characteristics.Database|Feature.Engagement.Tracker|PKIMetadata|CertificateRevocation|optimization_guide_model_store|Partitions|logs)(/|$)
+# Firefox profile storage (extensions/ stays monitored)
+!/(root|home/[^/]+)/[.]mozilla/firefox/[^/]+/(cache2|storage|sessionstore-backups|datareporting|saved-telemetry-pings|crashes|minidumps|startupCache|thumbnails)(/|$)
+
+# AI coding agents: transcripts, worktrees, caches. settings, hooks, plugins and skills stay monitored.
+!/(root|home/[^/]+)/[.]claude/(projects|todos|shell-snapshots|statsig|file-history|session-env|paste-cache|cache|backups|telemetry|debug|state|sessions|ide)(/|$)
+!/(root|home/[^/]+)/[.]codex/(worktrees|sessions|archived_sessions|tmp|[.]tmp|cache|attachments|sqlite|log|visualizations)(/|$)
+
+# tmpfs and scratch space: contents only (the directories themselves stay checked)
+!/tmp/.
+!/dev/shm/.
+!/run/user/.
+!/run/systemd/journal/.
+
+# Flatpak object store is content-addressed and verified by ostree (flatpak repair).
+# Installed apps/runtimes under app/ and runtime/ stay monitored.
+!/var/lib/flatpak/(repo|appstream|[.]removed)(/|$)
+!/(root|home/[^/]+)/[.]local/share/flatpak/(repo|appstream|[.]removed)(/|$)
+
+# AppStream software-catalog caches, regenerated from the package lists on every refresh
+!/var/lib/(swcatalog|app-info)(/|$)
+!/var/cache/(swcatalog|app-info)(/|$)
+EOF
+        if [[ $DRY_RUN -eq 0 && ! -e $aide_d/91_starhard_local ]]; then
+            record_rm "$aide_d/91_starhard_local"
+            cat > "$aide_d/91_starhard_local" <<'EOF'
+# StarHard: your own AIDE exclusions — never overwritten. One rule per line, e.g.
+#   !/home/[^/]+/[.]config/SomeApp/cache(/|$)
+# Find what churns in the daily report:  starhard-status  (AIDE section lists the top directories)
+# Test a path:  aide -c /etc/aide/aide.conf -p f:/some/path
+EOF
+            chmod 644 "$aide_d/91_starhard_local"
+        fi
+        if [[ $DRY_RUN -eq 0 && "$vol_old" != "$(cat "$aide_d/90_starhard_volatile")" && -f /var/lib/aide/aide.db ]]; then
+            mkdir -p "$STATE_DIR"
+            touch /var/lib/starhard/aide-refresh-needed
+            info "AIDE exclusions changed — baseline refresh queued (runs in the background, can take an hour or more)"
+        fi
+    fi
+
     # Baseline refresh after package transactions. Without it every upgrade turns the daily report
     # into thousands of "changed" lines and the report stops being read.
     write_file /usr/local/sbin/starhard-aide-refresh 755 <<'EOF'
@@ -2289,32 +2453,74 @@ EOF
 # StarHard: refresh the AIDE baseline (runs by itself a few minutes after packages change).
 # `aide --update` first REPORTS every difference against the old baseline, then writes the new one,
 # so nothing is absorbed silently: each report is kept as /var/log/starhard/aideupd-<timestamp>.log
+#
+# The last line of each report says how the run ended — starhard-status reads it:
+#   "StarHard: baseline replaced" | "StarHard: refresh FAILED ..." | "StarHard: refresh INTERRUPTED ..."
 FLAG=/var/lib/starhard/aide-refresh-needed
+LOCKDIR=/run/aide
+LOCK="$LOCKDIR/dailyaidecheck.lock"
+LOG=""
+LOCKED=""
 mkdir -p /var/log/starhard /var/lib/starhard
+mark() { [ -n "$LOG" ] && echo "StarHard: $*" >> "$LOG"; }
+unlock() { [ -n "$LOCKED" ] && dotlockfile -u "$LOCK" 2>/dev/null; LOCKED=""; }
+# A full scan can take hours. If it is stopped part-way (shutdown, reboot, systemctl stop), put the
+# flag back so the path unit starts the refresh again after the next boot instead of dropping it.
+on_signal() { touch "$FLAG"; mark "refresh INTERRUPTED — will run again after the next boot"; unlock; exit 1; }
+trap on_signal TERM INT HUP
 # started by the package-manager hook: let the transaction and its triggers finish first
 [ "$1" = "--settle" ] && sleep 300
 rm -f "$FLAG"
 LOG="/var/log/starhard/aideupd-$(date +%Y%m%d-%H%M%S).log"
+: > "$LOG"
+# Debian's dailyaidecheck writes the same aide.db.new: take its lock so the two never run at once
+# (waits for a running daily check; a daily check that starts meanwhile skips one night).
+if [ -d "$LOCKDIR" ] && command -v dotlockfile >/dev/null 2>&1; then
+    # -p records this script's PID (dotlockfile's parent) so a stale lock is recognised as such
+    if dotlockfile -p -r 120 -l "$LOCK"; then
+        LOCKED=1
+    else
+        mark "refresh FAILED — could not get $LOCK (daily AIDE check still running?)"
+        logger -t starhard-aide "baseline refresh FAILED: AIDE lock busy — run starhard-aide-refresh later"
+        exit 1
+    fi
+fi
+# Only a database written by THIS run may become the baseline: clear any leftover output first
+# (e.g. the daily check's, which it does not reuse). Safe — we hold the lock, nobody is writing it.
+rm -f /var/lib/aide/aide.db.new /var/lib/aide/aide.db.new.gz
 if command -v aide.wrapper >/dev/null 2>&1; then
-    aide.wrapper --update > "$LOG" 2>&1
+    aide.wrapper --update >> "$LOG" 2>&1
 elif [ -f /etc/aide/aide.conf ]; then
-    aide --update -c /etc/aide/aide.conf > "$LOG" 2>&1
+    aide --update -c /etc/aide/aide.conf >> "$LOG" 2>&1
 else
-    aide --update > "$LOG" 2>&1
+    aide --update >> "$LOG" 2>&1
 fi
 rc=$?
 # 0-7: finished (bits say added/removed/changed). 14 and up: error — keep the old baseline.
 if [ $rc -ge 14 ]; then
+    unlock
+    mark "refresh FAILED (aide rc=$rc) — old baseline kept"
     logger -t starhard-aide "baseline refresh FAILED (rc=$rc) — see $LOG"
     exit 1
 fi
 moved=0
 for ext in "" ".gz"; do
-    if [ -f "/var/lib/aide/aide.db.new$ext" ]; then
-        mv -f "/var/lib/aide/aide.db.new$ext" "/var/lib/aide/aide.db$ext" && moved=1
+    new="/var/lib/aide/aide.db.new$ext"
+    if [ -f "$new" ]; then
+        mv -f "$new" "/var/lib/aide/aide.db$ext" && moved=1
+        # Debian runs its daily check as _aide
+        id _aide >/dev/null 2>&1 && chown _aide:_aide "/var/lib/aide/aide.db$ext"
     fi
 done
-[ $moved -eq 1 ] && logger -t starhard-aide "baseline refreshed — the differences it absorbed are listed in $LOG"
+unlock
+if [ $moved -eq 1 ]; then
+    mark "baseline replaced"
+    logger -t starhard-aide "baseline refreshed — the differences it absorbed are listed in $LOG"
+else
+    mark "refresh FAILED — aide finished (rc=$rc) but wrote no new database; old baseline kept"
+    logger -t starhard-aide "baseline refresh FAILED: no new database written — see $LOG"
+    exit 1
+fi
 # keep the last 20 refresh reports
 ls -t /var/log/starhard/aideupd-*.log 2>/dev/null | tail -n +21 | xargs -r rm -f
 exit 0
@@ -2500,16 +2706,290 @@ sec_scanners() {
     # Weekly scan: ClamAV + unhide + package integrity + Lynis
     write_file /usr/local/sbin/starhard-scan 755 <<'__STARHARD_SCAN__'
 #!/usr/bin/env bash
-# StarHard weekly scan: ClamAV, unhide, package integrity, Lynis.
+# StarHard scans.
+#   weekly (starhard-scan.timer):    ClamAV, unhide, package integrity, Lynis
+#   daily  (starhard-persist.timer): starhard-scan --persist — persistence sweep
 # Interactive (terminal): live progress bars and stage summaries.
-# Timer / non-terminal: silent, log only.   Log: /var/log/starhard/scan-<date>.log
+# Timer / non-terminal: silent, log only.   Logs: /var/log/starhard/scan-<date>.log, persist-<time>.log
 # Options: --quiet (no terminal output)   --clam-only   --no-clam
-QUIET=0; CLAM_ONLY=0; NO_CLAM=0
-for a in "$@"; do case "$a" in --quiet) QUIET=1;; --clam-only) CLAM_ONLY=1;; --no-clam) NO_CLAM=1;; esac; done
+#          --persist         snapshot autostart/cron/units/keys/SUID/PAM/hooks/modules, report what changed
+#          --persist-ack     mark every reported persistence change as reviewed (starhard-status stops flagging)
+#          --persist-rebase  take a new snapshot without alerting (StarHard.sh runs this after it changes files)
+QUIET=0; CLAM_ONLY=0; NO_CLAM=0; PERSIST=""
+for a in "$@"; do
+    case "$a" in
+        --quiet) QUIET=1;; --clam-only) CLAM_ONLY=1;; --no-clam) NO_CLAM=1;;
+        --persist) PERSIST=sweep;; --persist-ack) PERSIST=ack;; --persist-rebase) PERSIST=rebase;;
+        -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    esac
+done
+
+#=============================================================== library =====
+# Side-effect free: tests source this file with STARHARD_SCAN_LIB=1 and stop at the marker below.
+
+# The same function as in starhard-status (tests check that the two copies stay identical).
+pkg_verify () 
+{ 
+    local f="$1" c p q line want have md5f pk alts=();
+    [[ -e "$f" ]] || { 
+        echo "unowned";
+        return 0
+    };
+    if command -v dpkg-query > /dev/null 2>&1; then
+        alts=("$f");
+        case "$f" in 
+            /usr/bin/* | /usr/sbin/* | /usr/lib/* | /usr/lib64/*)
+                alts+=("${f#/usr}")
+            ;;
+            /bin/* | /sbin/* | /lib/* | /lib64/*)
+                alts+=("/usr$f")
+            ;;
+        esac;
+        p="";
+        for c in "${alts[@]}";
+        do
+            while IFS= read -r line; do
+                [[ "$line" == "diversion by"* ]] && continue;
+                if [[ "$line" == *": $c" ]]; then
+                    q="${line%: "$c"}";
+                    p="${q%%,*}";
+                    break 2;
+                fi;
+            done < <(dpkg-query -S "$c" 2> /dev/null);
+        done;
+        [[ -n "$p" ]] || { 
+            echo "unowned";
+            return 0
+        };
+        pk="${p%%:*}";
+        want="";
+        for md5f in "/var/lib/dpkg/info/$p.md5sums" "/var/lib/dpkg/info/$pk.md5sums" /var/lib/dpkg/info/"$pk":*.md5sums;
+        do
+            [[ -f "$md5f" ]] || continue;
+            want="$(awk -v r="${c#/}" '{h=$1; sub(/^[0-9a-f]+ +/,""); if ($0==r) {print h; exit}}' "$md5f")";
+            [[ -n "$want" ]] && break;
+        done;
+        have="$(md5sum < "$f" 2> /dev/null | cut -c1-32)";
+        if [[ -n "$want" ]]; then
+            [[ "$want" == "$have" ]] && echo "ok $pk" || echo "modified $pk";
+            return 0;
+        fi;
+        want="$(dpkg-query -W -f='${Conffiles}\n' "$p" 2> /dev/null | awk -v f="$c" '$1==f {print $2; exit}')";
+        if [[ -n "$want" ]]; then
+            [[ "$want" == "$have" ]] && echo "ok $pk" || echo "conf $pk";
+        else
+            echo "ok $pk";
+        fi;
+    else
+        if command -v rpm > /dev/null 2>&1; then
+            p="$(rpm -qf --qf '%{NAME}\n' "$f" 2> /dev/null | head -1)";
+            [[ -n "$p" && "$p" != *" "* ]] || { 
+                echo "unowned";
+                return 0
+            };
+            line="$(rpm -Vf "$f" 2> /dev/null | awk -v f="$f" '$NF==f')";
+            if [[ -z "$line" || "${line:2:1}" != "5" ]]; then
+                echo "ok $p";
+            else
+                if [[ "$line" == *" c /"* ]]; then
+                    echo "conf $p";
+                else
+                    echo "modified $p";
+                fi;
+            fi;
+        else
+            if command -v pacman > /dev/null 2>&1; then
+                p="$(pacman -Qoq "$f" 2> /dev/null | head -1)";
+                [[ -n "$p" ]] || { 
+                    echo "unowned";
+                    return 0
+                };
+                line="$(pacman -Qkk "$p" 2> /dev/null | grep -F " $f " | grep -Ei 'checksum|mismatch')";
+                if [[ -z "$line" ]]; then
+                    echo "ok $p";
+                else
+                    if [[ "$f" == /etc/* ]]; then
+                        echo "conf $p";
+                    else
+                        echo "modified $p";
+                    fi;
+                fi;
+            else
+                echo "unowned";
+            fi;
+        fi;
+    fi
+}
+
+# Where persistence hides. Every entry: kind <TAB> path <TAB> type(f|l) <TAB> link-target <TAB> uid:gid:mode
+inv() {
+    local kind="$1" p; shift
+    for p in "$@"; do
+        [[ -e "$p" || -L "$p" ]] || continue
+        find "$p" -xdev -maxdepth 4 \( -type f -o -type l \) -printf "$kind\t%p\t%y\t%l\t%U:%G:%m\n" 2>/dev/null
+    done
+}
+persist_homes() {
+    getent passwd 2>/dev/null | awk -F: '($3 == 0 || ($3 >= 1000 && $3 < 65534)) && $6 ~ /^\/./ {print $6}' | sort -u
+}
+persist_sources() {
+    local h b d m
+    inv systemd   /etc/systemd/system /etc/systemd/user /etc/systemd/system-generators /etc/systemd/user-generators /usr/local/lib/systemd
+    inv cron      /etc/crontab /etc/anacrontab /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly \
+                  /var/spool/cron/crontabs /var/spool/cron/tabs /var/spool/cron/atjobs /var/spool/at
+    [[ -d /var/spool/cron && ! -d /var/spool/cron/crontabs && ! -d /var/spool/cron/tabs ]] && inv cron /var/spool/cron
+    inv autostart /etc/xdg/autostart
+    inv shell     /etc/profile /etc/profile.d /etc/bash.bashrc /etc/bashrc /etc/environment /etc/zshenv /etc/zprofile /etc/zshrc \
+                  /etc/zsh/zshenv /etc/zsh/zprofile /etc/zsh/zshrc /etc/zsh/zlogin
+    inv sshd      /etc/ssh/sshd_config /etc/ssh/sshd_config.d /etc/ssh/sshrc
+    inv sudo      /etc/sudoers /etc/sudoers.d
+    inv pam       /etc/pam.d
+    inv preload   /etc/ld.so.preload /etc/ld.so.conf /etc/ld.so.conf.d
+    inv udev      /etc/udev/rules.d
+    inv init      /etc/rc.local /etc/rc.d/rc.local /etc/init.d
+    inv hook      /etc/apt/apt.conf.d /etc/NetworkManager/dispatcher.d /etc/network/if-up.d /etc/network/if-pre-up.d \
+                  /etc/network/if-down.d /etc/pacman.d/hooks /etc/update-motd.d /etc/X11/Xsession.d /etc/X11/xinit/xinitrc.d \
+                  /etc/polkit-1/rules.d /etc/polkit-1/localauthority
+    inv modload   /etc/modules /etc/modules-load.d /etc/modprobe.d
+    inv binpath   /usr/local/bin /usr/local/sbin
+    while IFS= read -r h; do
+        inv autostart "$h/.config/autostart"
+        inv systemd   "$h/.config/systemd/user"
+        inv shell     "$h/.bashrc" "$h/.bash_profile" "$h/.bash_login" "$h/.profile" "$h/.bash_logout" "$h/.zshrc" \
+                      "$h/.zprofile" "$h/.zshenv" "$h/.zlogin" "$h/.config/fish/config.fish" "$h/.xprofile" \
+                      "$h/.xsessionrc" "$h/.xinitrc" "$h/.pam_environment"
+        inv sshkeys   "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2" "$h/.ssh/rc"
+        inv binpath   "$h/.local/bin"
+    done < <(persist_homes)
+    # PAM modules (skip /lib, /lib64 when they are merged-/usr symlinks: same files, other path)
+    for b in /usr/lib /usr/lib64 /lib /lib64; do
+        [[ -d "$b" && ! -L "$b" ]] || continue
+        inv pammod "$b/security"
+        for d in "$b"/*/security; do [[ -d "$d" ]] && inv pammod "$d"; done
+    done
+    # SUID/SGID programs on every local filesystem that honours them
+    while IFS= read -r m; do
+        # container image layers hold their own SUID files; they are not this host's programs
+        find "$m" -xdev \( -path '*/containers/storage' -o -path /var/lib/docker -o -path /var/lib/containerd \
+            -o -path /var/lib/lxc -o -path /var/lib/lxd -o -path /var/lib/machines -o -path '*/.local/share/docker' \) -prune \
+            -o \( -perm -4000 -o -perm -2000 \) -type f -printf "suid\t%p\tf\t\t%U:%G:%m\n" 2>/dev/null
+    done < <(findmnt -rn -o TARGET,FSTYPE,OPTIONS 2>/dev/null \
+             | awk '$2 ~ /^(ext[234]|xfs|btrfs|f2fs|zfs|jfs|bcachefs)$/ && $3 !~ /(^|,)nosuid(,|$)/ {print $1}')
+    # loaded kernel modules, by the file they were loaded from
+    while read -r m _; do
+        d="$(modinfo -n "$m" 2>/dev/null)"
+        [[ -f "$d" ]] && printf 'kmod\t%s\tf\t\t%s\n' "$d" "$(stat -c '%u:%g:%a' "$d")"
+    done < /proc/modules
+    return 0
+}
+
+# persist_inventory -> kind <TAB> path <TAB> digest(sha256 | ->link-target) <TAB> uid:gid:mode, one line per path
+persist_inventory() {
+    local raw line h p kind path t link meta
+    raw="$(mktemp)"
+    persist_sources | sort -t $'\t' -k2,2 -u > "$raw"
+    declare -A H=()
+    while IFS= read -r line; do
+        [[ "$line" == \\* ]] && continue          # sha256sum escapes odd file names; skip those
+        h="${line%% *}"; p="${line#*  }"; H["$p"]="$h"
+    done < <(awk -F'\t' '$3 == "f" {print $2}' "$raw" | tr '\n' '\0' | xargs -0 -r sha256sum 2>/dev/null)
+    while IFS=$'\t' read -r kind path t link meta; do
+        if [[ "$t" == l ]]; then printf '%s\t%s\t->%s\t%s\n' "$kind" "$path" "$link" "$meta"
+        else printf '%s\t%s\t%s\t%s\n' "$kind" "$path" "${H[$path]:-?}" "$meta"; fi
+    done < "$raw"
+    rm -f "$raw"
+}
+
+# persist_diff <old> <new> -> NEW|CHANGED|GONE <TAB> kind <TAB> path <TAB> digest
+persist_diff() {
+    awk -F'\t' '
+        NR == FNR { o[$2] = $3 "\t" $4; k[$2] = $1; next }
+        {
+            if (!($2 in o))                 print "NEW\t" $1 "\t" $2 "\t" $3
+            else if (o[$2] != $3 "\t" $4)   print "CHANGED\t" $1 "\t" $2 "\t" $3
+            delete o[$2]
+        }
+        END { for (p in o) print "GONE\t" k[p] "\t" p "\t-" }' "$1" "$2" | sort -t $'\t' -k3,3
+}
+
+# persist_verdict <what> <kind> <path> <digest> -> verdict(alert|info) <TAB> explanation
+persist_verdict() {
+    local what="$1" kind="$2" path="$3" dg="$4" tgt v
+    [[ "$what" == GONE ]] && { printf 'info\tremoved\n'; return 0; }
+    if [[ "$dg" == "->"* ]]; then
+        tgt="${dg#->}"
+        if [[ "$tgt" == /dev/null ]]; then printf 'info\tunit masked\n'
+        elif [[ "$kind" == systemd && "$tgt" =~ ^(/usr)?/lib/systemd/|^/usr/share/ ]]; then printf 'info\tpackaged unit enabled\n'
+        elif [[ "$tgt" != /* ]]; then printf 'info\trelative link -> %s\n' "$tgt"
+        else printf 'alert\tlink -> %s\n' "$tgt"; fi
+        return 0
+    fi
+    if [[ "$kind" == kmod && "$path" == */updates/dkms/* ]] \
+       && compgen -G "/var/lib/dkms/*/*/*/*/module/$(basename "${path%%.ko*}").ko*" >/dev/null; then
+        printf 'info\tDKMS-built module\n'; return 0
+    fi
+    v="$(pkg_verify "$path")"
+    case "$v" in
+        ok\ *)       printf 'info\tmatches package %s\n' "${v#ok }" ;;
+        conf\ *)
+            if [[ "$kind" =~ ^(sudo|pam|sshd|preload)$ ]]; then printf 'alert\tconfig of %s edited\n' "${v#conf }"
+            else printf 'info\tconfig of %s edited\n' "${v#conf }"; fi ;;
+        modified\ *) printf 'alert\tDIFFERS from package %s\n' "${v#modified }" ;;
+        *)           printf 'alert\tnot from any package\n' ;;
+    esac
+}
+
+# persist_report <old> <new> [fixed-verdict] -> the log rows: what kind path verdict explanation
+persist_report() {
+    local what kind path dg vr
+    while IFS=$'\t' read -r what kind path dg; do
+        if [[ -n "${3:-}" ]]; then vr="info	$3"; else vr="$(persist_verdict "$what" "$kind" "$path" "$dg")"; fi
+        printf '%s\t%s\t%s\t%s\n' "$what" "$kind" "$path" "$vr"
+    done < <(persist_diff "$1" "$2")
+}
+
+[[ "${STARHARD_SCAN_LIB:-0}" == "1" ]] && return 0 2>/dev/null
+#================================================================ main =======
 [[ -t 1 ]] || QUIET=1
 [[ $EUID -ne 0 ]] && { echo "Run as root: sudo starhard-scan"; exit 1; }
-
 mkdir -p /var/log/starhard /var/lib/starhard
+
+if [[ -n "$PERSIST" ]]; then
+    SNAP=/var/lib/starhard/persist.snapshot
+    umask 077
+    case "$PERSIST" in
+        ack)
+            touch /var/lib/starhard/persist.ack
+            echo "Persistence changes reported so far are marked as reviewed."
+            exit 0 ;;
+        sweep|rebase)
+            NEWSNAP="$(mktemp /var/lib/starhard/persist.snapshot.XXXXXX)"
+            persist_inventory > "$NEWSNAP"
+            PLOG="/var/log/starhard/persist-$(date +%Y%m%d-%H%M%S).log"
+            if [[ ! -s "$SNAP" ]]; then
+                printf '# persistence baseline created: %s entries\n' "$(grep -c . "$NEWSNAP")" > "$PLOG"
+                [[ $QUIET -eq 1 ]] || echo "Persistence baseline created: $(grep -c . "$NEWSNAP") entries watched."
+            else
+                fixed=""; [[ "$PERSIST" == rebase ]] && fixed="re-baselined after a StarHard run"
+                rows="$(persist_report "$SNAP" "$NEWSNAP" "$fixed")"
+                if [[ -n "$rows" ]]; then
+                    { printf '# persistence sweep %s (%s)\n' "$(date '+%F %T')" "$PERSIST"; printf '%s\n' "$rows"; } > "$PLOG"
+                    na="$(awk -F'\t' '$4 == "alert"' <<< "$rows" | grep -c .)"
+                    [[ $na -gt 0 ]] && logger -t starhard-persist "$na unexplained change(s) in persistence locations — see $PLOG"
+                    if [[ $QUIET -eq 0 ]]; then
+                        echo "Persistence sweep: $(grep -c . <<< "$rows") change(s), $na unexplained — $PLOG"
+                        awk -F'\t' '$4 == "alert" {printf "  %-7s %-9s %s  (%s)\n", $1, $2, $3, $5}' <<< "$rows"
+                    fi
+                else
+                    [[ $QUIET -eq 1 ]] || echo "Persistence sweep: no changes."
+                fi
+            fi
+            mv -f "$NEWSNAP" "$SNAP"; chmod 600 "$SNAP"
+            ls -t /var/log/starhard/persist-*.log 2>/dev/null | tail -n +91 | xargs -r rm -f
+            exit 0 ;;
+    esac
+fi
+
 LOG="/var/log/starhard/scan-$(date +%F).log"
 TMP="$(mktemp -d /tmp/starhard-scan.XXXXXX)"; trap 'rm -rf "$TMP"' EXIT
 T0=$(date +%s)
@@ -2721,36 +3201,49 @@ __STARHARD_SCAN__
     write_file /usr/local/sbin/starhard-status 755 <<'__STARHARD_STATUS__'
 #!/usr/bin/env bash
 # starhard-status — one-screen digest of what the StarHard tooling has found.
-# Usage: sudo starhard-status [--days N] [--json] [--quiet]
-#   --days N   look back N days (default 7)
-#   --json     machine-readable output (one JSON object) instead of the digest
-#   --quiet    print nothing; use the exit code only
+# Usage: sudo starhard-status [--days N] [--json] [--quiet] [--accept-listeners]
+#   --days N             look back N days (default 7)
+#   --json               machine-readable output (one JSON object) instead of the digest
+#   --quiet              print nothing; use the exit code only
+#   --accept-listeners   record the services reachable from the network now as expected
 # Exit code: 0 = nothing needs attention, 1 = at least one "!!" item, 2 = usage error.
-DAYS=7; JSON=0; QUIET=0
+# Findings you have decided to live with: /etc/starhard/status-accept (one regex per line;
+# a matching "!!" item is shown as "--  … (accepted)" and no longer counts).
+DAYS=7; JSON=0; QUIET=0; ACCEPT_LISTENERS=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --days)  DAYS="${2:-}"; shift ;;
         --json)  JSON=1 ;;
         --quiet) QUIET=1 ;;
-        -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --accept-listeners) ACCEPT_LISTENERS=1 ;;
+        -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
     esac
     shift
 done
 [[ "$DAYS" =~ ^[0-9]+$ && "$DAYS" -ge 1 ]] || { echo "--days needs a positive whole number" >&2; exit 2; }
-[[ $EUID -ne 0 ]] && { echo "Run as root: sudo starhard-status" >&2; exit 2; }
 
+STATE=/var/lib/starhard
 if [[ -t 1 && $JSON -eq 0 ]]; then
-    R=$'\033[0;31m'; G=$'\033[0;32m'; Y=$'\033[1;33m'; B=$'\033[0;34m'; N=$'\033[0m'
+    R=$'\033[0;31m'; G=$'\033[0;32m'; Y=$'\033[1;33m'; B=$'\033[0;34m'; D=$'\033[2m'; N=$'\033[0m'
 else
-    R=''; G=''; Y=''; B=''; N=''
+    R=''; G=''; Y=''; B=''; D=''; N=''
 fi
 ISSUES=0; SECTION=""
 REC_L=(); REC_S=(); REC_M=()
+ACCEPT_RE=""
+if [[ -s /etc/starhard/status-accept ]]; then
+    ACCEPT_RE="$(grep -Ev '^[[:space:]]*(#|$)' /etc/starhard/status-accept | paste -sd'|')"
+fi
 rec()    { REC_L+=("$1"); REC_S+=("$SECTION"); REC_M+=("$2"); }
 out()    { [[ $JSON -eq 1 || $QUIET -eq 1 ]] || printf '%s\n' "$1"; }
 ok()     { rec ok "$1";     out "  ${G}OK  ${N} $1"; }
-bad()    { rec bad "$1";    ISSUES=$((ISSUES+1)); out "  ${R}!!  ${N} $1"; }
+bad() {
+    if [[ -n "$ACCEPT_RE" ]] && grep -Eq -- "$ACCEPT_RE" <<< "$1" 2>/dev/null; then
+        rec accepted "$1"; out "  ${Y}--  ${N} $1 ${D}(accepted)${N}"; return 0
+    fi
+    rec bad "$1"; ISSUES=$((ISSUES+1)); out "  ${R}!!  ${N} $1"
+}
 note()   { rec note "$1";   out "  ${Y}--  ${N} $1"; }
 detail() { rec detail "$1"; out "        $1"; }
 hdr()    { SECTION="$1"; out ""; out "${B}== $1 ==${N}"; }
@@ -2760,6 +3253,225 @@ json_esc() {
     s="${s//[[:cntrl:]]/}"
     printf '%s' "$s"
 }
+
+#=============================================================== library =====
+# Side-effect free: tests source this file with STARHARD_STATUS_LIB=1 and stop at the marker below.
+
+# pkg_verify <path> — does this file match what its package shipped?
+#   prints: "ok <pkg>"        identical to the packaged file (an upgrade explains the change)
+#           "conf <pkg>"      a package config file edited locally (normal for /etc)
+#           "modified <pkg>"  differs from the package — nothing legitimate explains that
+#           "unowned"         no installed package owns it
+pkg_verify() {
+    local f="$1" c p q line want have md5f pk alts=()
+    [[ -e "$f" ]] || { echo "unowned"; return 0; }
+    if command -v dpkg-query >/dev/null 2>&1; then
+        # merged-/usr: dpkg may have the file under /bin, /sbin or /lib while it is read via /usr
+        alts=("$f")
+        case "$f" in
+            /usr/bin/*|/usr/sbin/*|/usr/lib/*|/usr/lib64/*) alts+=("${f#/usr}") ;;
+            /bin/*|/sbin/*|/lib/*|/lib64/*)                 alts+=("/usr$f") ;;
+        esac
+        p=""
+        for c in "${alts[@]}"; do
+            while IFS= read -r line; do
+                [[ "$line" == "diversion by"* ]] && continue
+                if [[ "$line" == *": $c" ]]; then q="${line%: "$c"}"; p="${q%%,*}"; break 2; fi
+            done < <(dpkg-query -S "$c" 2>/dev/null)
+        done
+        [[ -n "$p" ]] || { echo "unowned"; return 0; }
+        pk="${p%%:*}"
+        want=""
+        for md5f in "/var/lib/dpkg/info/$p.md5sums" "/var/lib/dpkg/info/$pk.md5sums" /var/lib/dpkg/info/"$pk":*.md5sums; do
+            [[ -f "$md5f" ]] || continue
+            want="$(awk -v r="${c#/}" '{h=$1; sub(/^[0-9a-f]+ +/,""); if ($0==r) {print h; exit}}' "$md5f")"
+            [[ -n "$want" ]] && break
+        done
+        have="$(md5sum < "$f" 2>/dev/null | cut -c1-32)"
+        if [[ -n "$want" ]]; then
+            [[ "$want" == "$have" ]] && echo "ok $pk" || echo "modified $pk"
+            return 0
+        fi
+        # not in md5sums: a conffile (checksum kept in the package status instead)
+        want="$(dpkg-query -W -f='${Conffiles}\n' "$p" 2>/dev/null | awk -v f="$c" '$1==f {print $2; exit}')"
+        if [[ -n "$want" ]]; then
+            [[ "$want" == "$have" ]] && echo "ok $pk" || echo "conf $pk"
+        else
+            echo "ok $pk"    # owned, but the package ships no checksum for it (generated at install)
+        fi
+    elif command -v rpm >/dev/null 2>&1; then
+        p="$(rpm -qf --qf '%{NAME}\n' "$f" 2>/dev/null | head -1)"
+        [[ -n "$p" && "$p" != *" "* ]] || { echo "unowned"; return 0; }
+        line="$(rpm -Vf "$f" 2>/dev/null | awk -v f="$f" '$NF==f')"
+        if [[ -z "$line" || "${line:2:1}" != "5" ]]; then echo "ok $p"
+        elif [[ "$line" == *" c /"* ]]; then echo "conf $p"
+        else echo "modified $p"; fi
+    elif command -v pacman >/dev/null 2>&1; then
+        p="$(pacman -Qoq "$f" 2>/dev/null | head -1)"
+        [[ -n "$p" ]] || { echo "unowned"; return 0; }
+        line="$(pacman -Qkk "$p" 2>/dev/null | grep -F " $f " | grep -Ei 'checksum|mismatch')"
+        if [[ -z "$line" ]]; then echo "ok $p"
+        elif [[ "$f" == /etc/* ]]; then echo "conf $p"
+        else echo "modified $p"; fi
+    else
+        echo "unowned"
+    fi
+}
+
+# aide_entries <log> — AIDE's summary lines ("f++++: /x", "f----: /x", "f   ... .C... : /x")
+# as TSV: added|removed|changed <TAB> type-char <TAB> path
+aide_entries() {
+    awk '
+        match($0, /^[fdlbcpsD!][^:]*: \//) {
+            t = substr($0, 1, 1); fl = substr($0, 2, RLENGTH - 4); path = substr($0, RLENGTH)
+            if (fl !~ /[-+. ]/) next                  # "Directory: /x", "File: /x" detail headers
+            g = fl; gsub(/ /, "", g)
+            kind = (g ~ /^\++$/) ? "added" : (g ~ /^-+$/) ? "removed" : "changed"
+            print kind "\t" t "\t" path
+        }' "$1" 2>/dev/null
+}
+
+# Paths whose change matters on its own: accounts, privilege, auth, boot, binaries, ssh keys.
+SENSITIVE_RE='^/(etc/(passwd|shadow|group|gshadow|sudoers|sudoers\.d/|ssh/|pam\.d/|security/|ld\.so\.|cron|crontab|systemd/|profile|bash\.bashrc|environment|rc\.local|modprobe\.d/|modules)|s?bin/|usr/s?bin/|usr/local/s?bin/|usr/lib(64)?/security/|usr/lib/[^/]+/security/|lib(64)?/security/|lib/[^/]+/security/|boot/|root/\.ssh/|home/[^/]+/\.ssh/)'
+
+# addr_scope <local-address as ss prints it> -> loop | tailnet | any | lan
+addr_scope() {
+    local a="$1"
+    case "$a" in
+        *%lo|127.*|"[::1]"|::1|"[::ffff:127."*)                    echo loop ;;
+        *%tailscale0|"[fd7a:115c:a1e0:"*)                           echo tailnet ;;
+        100.*)
+            local o2="${a#100.}"; o2="${o2%%.*}"
+            if [[ "$o2" =~ ^[0-9]+$ && $o2 -ge 64 && $o2 -le 127 ]]; then echo tailnet; else echo lan; fi ;;
+        0.0.0.0|"*"|"[::]"|::|"[::ffff:0.0.0.0]")                    echo any ;;
+        *)                                                           echo lan ;;
+    esac
+}
+
+# listeners — sockets accepting traffic, from ss: proto <TAB> address <TAB> port <TAB> process <TAB> pid
+listeners() {
+    ss -H -tulpn 2>/dev/null | awk '
+        {
+            local = $5; i = match(local, /:[^:]*$/)
+            if (!i) next
+            addr = substr(local, 1, i - 1); port = substr(local, i + 1)
+            proc = "?"; pid = ""
+            if (match($0, /users:\(\("[^"]*",pid=[0-9]+/)) {
+                u = substr($0, RSTART, RLENGTH); sub(/^users:\(\("/, "", u)
+                proc = u; sub(/",pid=.*/, "", proc); pid = u; sub(/^.*pid=/, "", pid)
+            }
+            print $1 "\t" addr "\t" port "\t" proc "\t" pid
+        }'
+}
+
+# fw_rules — the host firewall's inbound allow rules, normalised:
+#   proto(tcp|udp|any) <TAB> first-port <TAB> last-port <TAB> source <TAB> interface(or -)
+# A line "default<TAB>allow" means the inbound default policy accepts everything.
+fw_rules() {
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+        ufw status verbose 2>/dev/null | grep -q 'allow (incoming)' && printf 'default\tallow\n'
+        ufw status 2>/dev/null | awk '
+            /^--/ { body = 1; next }
+            !body || NF < 3 { next }
+            {
+                line = $0
+                if (!match(line, / (ALLOW|LIMIT)( IN)? /)) next
+                to = substr(line, 1, RSTART - 1); from = substr(line, RSTART + RLENGTH)
+                gsub(/^ +| +$/, "", to); gsub(/^ +| +$/, "", from)
+                gsub(/ \(v6\)/, "", to); gsub(/ \(v6\)/, "", from)
+                iface = "-"
+                if (match(to, / on [^ ]+$/)) { iface = substr(to, RSTART + 4); to = substr(to, 1, RSTART - 1) }
+                print to "\t" from "\t" iface
+            }' | while IFS=$'\t' read -r to from iface; do
+                local proto ports p lo hi
+                if [[ "$to" == "Anywhere" ]]; then printf 'any\t1\t65535\t%s\t%s\n' "$from" "$iface"; continue; fi
+                if [[ ! "$to" =~ ^[0-9] ]]; then
+                    # an application profile ("OpenSSH"): ask ufw for its ports
+                    to="$(ufw app info "$to" 2>/dev/null | awk '/^Ports?:/ {f=1; next} f && NF {gsub(/^ +/,""); print; exit}')"
+                    [[ -n "$to" ]] || continue
+                fi
+                proto="any"; ports="$to"
+                [[ "$to" == */* ]] && { proto="${to##*/}"; ports="${to%/*}"; }
+                for p in ${ports//,/ }; do
+                    lo="${p%%:*}"; hi="${p##*:}"
+                    [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] && printf '%s\t%s\t%s\t%s\t%s\n' "$proto" "$lo" "$hi" "$from" "$iface"
+                done
+            done
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        local s pp
+        { firewall-cmd --list-ports 2>/dev/null | tr ' ' '\n'
+          for s in $(firewall-cmd --list-services 2>/dev/null); do
+              firewall-cmd --info-service="$s" 2>/dev/null | awk -F': ' '/^ *ports:/ {print $2}' | tr ' ' '\n'
+          done; } | while read -r pp; do
+            [[ "$pp" == */* ]] || continue
+            local pr="${pp%/*}"
+            printf '%s\t%s\t%s\tAnywhere\t-\n' "${pp##*/}" "${pr%%-*}" "${pr##*-}"
+        done
+    elif command -v nft >/dev/null 2>&1 && nft list table inet starhard >/dev/null 2>&1; then
+        nft list table inet starhard 2>/dev/null | awk '
+            /dport/ && /accept/ && !/iifname/ {
+                proto = ($0 ~ /udp dport/) ? "udp" : "tcp"
+                s = $0; sub(/.*dport /, "", s); sub(/ accept.*/, "", s); gsub(/[{} ]/, "", s)
+                n = split(s, a, ",")
+                for (i = 1; i <= n; i++) { split(a[i], r, "-"); print proto "\t" r[1] "\t" (r[2] ? r[2] : r[1]) "\tAnywhere\t-" }
+            }'
+    else
+        printf 'default\tallow\n'      # no firewall: everything that listens is reachable
+    fi
+}
+
+# fw_verdict <proto> <port> <rules-file> -> "open <source>" | "open-on <iface>" | "blocked"
+fw_verdict() {
+    local proto="$1" port="$2" rules="$3" best="blocked" rp lo hi src ifc
+    grep -q '^default	allow' "$rules" 2>/dev/null && { echo "open Anywhere"; return 0; }
+    while IFS=$'\t' read -r rp lo hi src ifc; do
+        [[ "$rp" == default ]] && continue
+        [[ "$rp" == any || "$rp" == "$proto" ]] || continue
+        [[ "$port" -ge "$lo" && "$port" -le "$hi" ]] 2>/dev/null || continue
+        if [[ "$ifc" == "-" ]]; then echo "open $src"; return 0; fi
+        best="open-on $ifc"
+    done < "$rules"
+    echo "$best"
+}
+
+# unit_of <pid> -> the systemd unit a process belongs to (empty if none)
+unit_of() {
+    local cg
+    cg="$(awk -F: '$1=="0" {print $3; exit}' "/proc/$1/cgroup" 2>/dev/null)"
+    [[ "$cg" =~ ^/system\.slice/(.+/)?([^/]+\.service)$ ]] && echo "${BASH_REMATCH[2]}"
+    return 0
+}
+
+# blk_chain_has <device> <TYPE> — is <TYPE> (e.g. crypt) anywhere under this block device?
+blk_chain_has() { lsblk -rno TYPE -s "$1" 2>/dev/null | grep -qx "$2"; }
+
+# luks_info <device> -> "<version> <pbkdf>" of the LUKS container under <device>, e.g. "2 argon2id"
+luks_info() {
+    local dev v k
+    dev="$(lsblk -rnpo NAME,FSTYPE -s "$1" 2>/dev/null | awk '$2=="crypto_LUKS" {print $1; exit}')"
+    [[ -n "$dev" ]] || return 1
+    v="$(cryptsetup luksDump "$dev" 2>/dev/null | awk '/^Version:/ {print $2; exit}')"
+    k="$(cryptsetup luksDump "$dev" 2>/dev/null | awk '/PBKDF:/ {print $2; exit}')"
+    [[ "$v" == 1 && -z "$k" ]] && k="pbkdf2"
+    echo "${v:-?} ${k:-?}"
+}
+
+# taint_letters <mask> -> the kernel's taint flags that matter here, as letters
+taint_letters() {
+    local m="$1" s=""
+    (( m & 1 ))    && s+="P"     # proprietary module
+    (( m & 2 ))    && s+="F"     # module force-loaded
+    (( m & 8 ))    && s+="R"     # module force-unloaded
+    (( m & 4096 )) && s+="O"     # out-of-tree module
+    (( m & 8192 )) && s+="E"     # unsigned module
+    (( m & 32768 )) && s+="K"    # live-patched
+    echo "$s"
+}
+
+[[ "${STARHARD_STATUS_LIB:-0}" == "1" ]] && return 0 2>/dev/null
+#================================================================ main =======
+[[ $EUID -ne 0 ]] && { echo "Run as root: sudo starhard-status" >&2; exit 2; }
+mkdir -p "$STATE" 2>/dev/null
 
 hdr "System"
 detail "$(uname -n) — $(uname -r) — up $(uptime -p 2>/dev/null | sed 's/^up //')"
@@ -2788,6 +3500,78 @@ elif command -v dnf >/dev/null 2>&1; then
     if [[ "${n:-0}" -gt 0 ]]; then bad "$n security update(s) pending"; else ok "No security updates pending"; fi
 fi
 command -v pihole >/dev/null 2>&1 && note "Pi-hole: $(pihole -v 2>/dev/null | head -1 | sed 's/^ *//')  (update with: pihole -up)"
+
+hdr "StarHard jobs"
+# Each job is judged by what systemd recorded — when its timer last fired and how the run ended —
+# not by whether a log file happens to exist.
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    now=$(date +%s)
+    unit_ts() {
+        # unit_ts <unit> <property> -> epoch seconds, or empty if never
+        local v
+        v="$(systemctl show --timestamp=unix -p "$2" --value "$1" 2>/dev/null)"
+        [[ "$v" =~ ^@([0-9]+) ]] && { echo "${BASH_REMATCH[1]}"; return 0; }
+        v="$(systemctl show -p "$2" --value "$1" 2>/dev/null)"
+        [[ -n "$v" && "$v" != "n/a" ]] && date -d "$v" +%s 2>/dev/null
+        return 0
+    }
+    job() {
+        # job <timer> <service> <max-hours> <label>
+        local timer="$1" svc="$2" maxh="$3" label="$4" last res act age
+        if ! systemctl list-unit-files "$timer" --no-legend 2>/dev/null | grep -q .; then
+            return 1
+        fi
+        if ! systemctl is-enabled -q "$timer" 2>/dev/null || ! systemctl is-active -q "$timer" 2>/dev/null; then
+            bad "$label: $timer is not active — systemctl enable --now $timer"; return 0
+        fi
+        act="$(systemctl show -p ActiveState --value "$svc" 2>/dev/null)"
+        res="$(systemctl show -p Result --value "$svc" 2>/dev/null)"
+        last="$(unit_ts "$timer" LastTriggerUSec)"
+        # a run started by hand (or by Persistent= at boot) counts too: use whichever is newer
+        local ran; ran="$(unit_ts "$svc" ExecMainExitTimestamp)"
+        [[ -n "$ran" && ( -z "$last" || "$ran" -gt "$last" ) ]] && last="$ran"
+        if [[ "$act" == "activating" || "$act" == "active" ]]; then
+            ok "$label: running now"; return 0
+        fi
+        if [[ -z "$last" ]]; then
+            # never fired: fine for a freshly installed timer, not for an old one
+            local since; since="$(unit_ts "$timer" ActiveEnterTimestamp)"
+            if [[ -n "$since" && $(( (now - since) / 3600 )) -gt $maxh ]]; then
+                bad "$label: timer active for $(( (now - since) / 3600 ))h but never fired"
+            else
+                note "$label: not run yet (first run: $(systemctl show -p NextElapseUSecRealtime --value "$timer" 2>/dev/null))"
+            fi
+            return 0
+        fi
+        age=$(( (now - last) / 3600 ))
+        if [[ "$act" == "failed" || ( -n "$res" && "$res" != "success" ) ]]; then
+            bad "$label: last run ${age}h ago FAILED ($res) — journalctl -u $svc -n 30"
+        elif [[ $age -gt $maxh ]]; then
+            bad "$label: last run ${age}h ago (expected every $(( maxh / 24 ))d or so) — is the machine asleep at the scheduled time? systemctl list-timers $timer"
+        else
+            ok "$label: last run ${age}h ago, succeeded"
+        fi
+        return 0
+    }
+    job starhard-scan.timer      starhard-scan.service      $((8*24)) "Weekly scan"
+    job starhard-persist.timer   starhard-persist.service   48        "Daily persistence sweep" || true
+    job starhard-notify.timer    starhard-notify.service    48        "Daily alerting"
+    job dailyaidecheck.timer     dailyaidecheck.service     48        "Daily AIDE check" \
+        || job starhard-aide-check.timer starhard-aide-check.service 48 "Daily AIDE check" \
+        || { [[ -f /etc/cron.daily/dailyaidecheck || -f /etc/cron.daily/aide ]] && note "Daily AIDE check runs from cron (not tracked here)"; }
+    if systemctl list-unit-files starhard-aide-refresh.path --no-legend 2>/dev/null | grep -q .; then
+        if systemctl is-active -q starhard-aide-refresh.path; then ok "AIDE refresh trigger armed (after package changes)"
+        else bad "AIDE refresh trigger not active — systemctl enable --now starhard-aide-refresh.path"; fi
+    fi
+    for u in clamav-freshclam.service freshclam.service; do
+        if systemctl list-unit-files "$u" --no-legend 2>/dev/null | grep -q .; then
+            systemctl is-active -q "$u" || bad "ClamAV signature updater $u is not running"
+            break
+        fi
+    done
+else
+    note "No systemd: StarHard jobs are not tracked here"
+fi
 
 hdr "Malware scan (ClamAV / unhide / integrity) — last $DAYS days"
 scanlog="$(ls -t /var/log/starhard/scan-*.log 2>/dev/null | head -1)"
@@ -2848,24 +3632,139 @@ else
         c="$(grep -m1 -E '^ *Changed entries:' "$aidelog" | awk '{print $NF}')"
         if [[ -n "$a$r$c" ]]; then
             if [[ "${a:-0}" -gt 5000 || "${r:-0}" -gt 5000 ]]; then
-                bad "AIDE baseline is stale (added ${a:-0}, removed ${r:-0}) — reports are noise until you rebuild: aideinit --yes --force"
+                # Thousands of entries a day is churn in volatile paths (caches, downloads, temp),
+                # not a stale baseline: a rebuild alone brings it straight back. Show where it comes from.
+                # A report written before the exclusions changed, or with a refresh queued, says nothing
+                # about the next one: report it, but don't count it.
+                newer_rules=0
+                for xf in /etc/aide/aide.conf.d/9[01]_starhard_*; do
+                    [[ -f "$xf" && "$xf" -nt "$aidelog" ]] && newer_rules=1
+                done
+                if [[ $newer_rules -eq 1 || -e /var/lib/starhard/aide-refresh-needed ]] \
+                   || systemctl is-active -q starhard-aide-refresh.service 2>/dev/null; then
+                    note "Last AIDE report (${aage}d ago) predates the current exclusions or a pending refresh (added ${a:-0}, removed ${r:-0}, changed ${c:-0}) — the first check after the refresh is the one to read"
+                else
+                    bad "Daily AIDE report is noise (added ${a:-0}, removed ${r:-0}, changed ${c:-0}) — busiest directories:"
+                fi
+                # group by the first 3 path components (/home/<user>/.cache), 4 under /var/lib (/var/lib/flatpak/repo)
+                aide_entries "$aidelog" | cut -f3 \
+                    | awk -F/ '{ n = ($2 == "var" && $3 == "lib") ? 5 : 4
+                                 o = ""; for (i = 2; i <= n && i <= NF; i++) o = o "/" $i; print o }' \
+                    | sort | uniq -c | sort -rn | head -6 \
+                    | while read -r n d; do detail "$(printf '%6s  %s' "$n" "$d")"; done
+                if [[ -f /etc/aide/aide.conf.d/90_starhard_volatile ]]; then
+                    note "Exclude what churns by design in /etc/aide/aide.conf.d/91_starhard_local, then: starhard-aide-refresh"
+                elif [[ -d /etc/aide/aide.conf.d ]]; then
+                    note "Re-run StarHard.sh to install the volatile-path exclusions (90_starhard_volatile), or add your own to /etc/aide/aide.conf.d/"
+                else
+                    note "Exclude what churns by design (caches, downloads, temp) in your aide.conf, then: starhard-aide-refresh"
+                fi
             else
                 note "Last check (${aage}d ago): added ${a:-0}, removed ${r:-0}, changed ${c:-0} — $aidelog"
             fi
-            crit="$(grep -E '^(changed|f[^ ]*):? */(etc/(passwd|shadow|sudoers|ssh)|usr/(s?bin)/|usr/local/s?bin/)' "$aidelog" | head -5)"
-            if [[ -n "$crit" ]]; then
-                bad "Changes in sensitive paths:"
-                while IFS= read -r l; do detail "$l"; done <<< "$crit"
+            # Triage every added/changed FILE in a sensitive path against its package: a file that is
+            # byte-identical to what its package shipped was changed by an upgrade, not by someone.
+            n_pkg=0; n_conf=0; n_gen=0; tri_bad=(); tri_conf=(); tri_gen=(); n_seen=0
+            while IFS=$'\t' read -r kind t path; do
+                [[ "$kind" == removed || "$t" != f ]] && continue
+                n_seen=$((n_seen+1)); [[ $n_seen -gt 300 ]] && break
+                v="$(pkg_verify "$path")"
+                case "$v" in
+                    ok\ *)       n_pkg=$((n_pkg+1)) ;;
+                    conf\ *)     n_conf=$((n_conf+1)); tri_conf+=("$kind ${path} (config of ${v#conf })") ;;
+                    modified\ *) tri_bad+=("$kind ${path} — DIFFERS from package ${v#modified }") ;;
+                    unowned)
+                        if [[ "$path" =~ ^/etc/ssh/ssh_host_.*_key(\.pub)?$ && "$kind" == added ]]; then
+                            n_gen=$((n_gen+1)); tri_gen+=("$path (new SSH host key — generated by openssh-server)")
+                        elif [[ "$path" =~ ^/(usr/)?(s?bin|lib(64)?)/ || "$path" =~ ^/usr/(local/)?(s?bin|lib(64)?)/ || "$path" =~ ^/boot/ || "$path" =~ /\.ssh/ ]]; then
+                            tri_bad+=("$kind ${path} — not from any package")
+                        else
+                            case "$path" in
+                                /etc/ld.so.cache)        why="rebuilt by ldconfig after library changes" ;;
+                                /etc/ssh/sshd_config)    why="written by openssh-server's installer (ucf), edited by StarHard section 6" ;;
+                                /etc/passwd-|/etc/shadow-|/etc/group-|/etc/gshadow-|/etc/subuid-|/etc/subgid-)
+                                                         why="backup copy written by shadow tools" ;;
+                                /etc/ssh/ssh_known_hosts|/etc/ssh/moduli) why="local or generated file" ;;
+                                *)                       why="no package — local or generated file" ;;
+                            esac
+                            n_gen=$((n_gen+1)); tri_gen+=("$kind ${path} ($why)")
+                        fi ;;
+                esac
+            done < <(aide_entries "$aidelog" | SRE="$SENSITIVE_RE" awk -F'\t' '$3 ~ ENVIRON["SRE"]')
+            if [[ ${#tri_bad[@]} -gt 0 ]]; then
+                bad "Sensitive files changed that no package explains:"
+                for l in "${tri_bad[@]:0:10}"; do detail "$l"; done
+                [[ ${#tri_bad[@]} -gt 10 ]] && detail "… $(( ${#tri_bad[@]} - 10 )) more — $aidelog"
             fi
+            if [[ ${#tri_gen[@]} -gt 0 ]]; then
+                note "Local/generated files in sensitive paths ($n_gen) — expected after setup or an upgrade, otherwise look closer:"
+                for l in "${tri_gen[@]:0:5}"; do detail "$l"; done
+            fi
+            [[ ${#tri_conf[@]} -gt 0 ]] && { note "Config files edited locally ($n_conf):"; for l in "${tri_conf[@]:0:5}"; do detail "$l"; done; }
+            [[ $n_pkg -gt 0 ]] && ok "$n_pkg changed file(s) in sensitive paths match their packages exactly (upgrades)"
+            [[ $n_seen -gt 300 ]] && note "Triage stopped after 300 files — refresh the baseline after upgrades: starhard-aide-refresh"
             note "After a legitimate upgrade, refresh the baseline: starhard-aide-refresh  (automatic after package transactions)"
         else
             note "Last check (${aage}d ago): see $aidelog"
         fi
     fi
 fi
-upd="$(find /var/log/starhard -maxdepth 1 -name 'aideupd-*.log' -mtime "-$DAYS" 2>/dev/null | wc -l)"
-[[ "${upd:-0}" -gt 0 ]] && note "Baseline auto-refreshed $upd time(s) after package changes — what each refresh absorbed: /var/log/starhard/aideupd-*.log"
-[[ -e /var/lib/starhard/aide-refresh-needed ]] && note "Baseline refresh pending (packages changed; runs within minutes)"
+# Each refresh report ends with how the run went ("StarHard: baseline replaced" / "... FAILED" /
+# "... INTERRUPTED"); reports from before StarHard wrote that line are counted as unknown.
+upd_ok=0; upd_bad=0; upd_unk=0; upd_last_bad=""
+while IFS= read -r f; do
+    last="$(tail -n 1 "$f" 2>/dev/null)"
+    case "$last" in
+        "StarHard: baseline replaced"*) upd_ok=$((upd_ok + 1)) ;;
+        "StarHard: refresh "*)          upd_bad=$((upd_bad + 1)); upd_last_bad="$f: ${last#StarHard: }" ;;
+        *)                              upd_unk=$((upd_unk + 1)) ;;
+    esac
+done < <(find /var/log/starhard -maxdepth 1 -name 'aideupd-*.log' -mtime "-$DAYS" 2>/dev/null | sort)
+[[ $upd_ok -gt 0 ]] && note "Baseline refreshed $upd_ok time(s) after package changes — what each absorbed: /var/log/starhard/aideupd-*.log"
+if [[ $upd_bad -gt 0 ]]; then
+    bad "$upd_bad baseline refresh(es) did not complete — last: $upd_last_bad"
+fi
+[[ $upd_unk -gt 0 ]] && note "$upd_unk older refresh report(s) predate outcome tracking — completion unknown"
+if [[ -e /var/lib/starhard/aide-refresh-needed ]]; then
+    if systemctl is-active -q starhard-aide-refresh.service 2>/dev/null; then
+        note "Baseline refresh running now (a full scan can take an hour or more)"
+    else
+        note "Baseline refresh pending (starts within minutes, or after the next boot if a shutdown interrupted it)"
+    fi
+fi
+
+hdr "Persistence (autostart, cron, units, keys, SUID, PAM, hooks) — last $DAYS days"
+# starhard-scan --persist (daily) snapshots every place a foothold usually hides and logs what changed.
+# Rows: NEW|CHANGED|GONE <TAB> kind <TAB> path <TAB> verdict <TAB> detail; verdict "alert" needs a look.
+psnap="$STATE/persist.snapshot"
+if [[ ! -s "$psnap" ]]; then
+    note "No persistence baseline yet — created by the daily sweep, or now: starhard-scan --persist"
+else
+    pack="$STATE/persist.ack"
+    p_alert=(); p_other=0; p_logs=0
+    while IFS= read -r pl; do
+        [[ -e "$pack" && ! "$pl" -nt "$pack" ]] && continue
+        p_logs=$((p_logs+1))
+        while IFS=$'\t' read -r what kind path verdict info; do
+            [[ "$what" =~ ^(NEW|CHANGED|GONE)$ ]] || continue
+            if [[ "$verdict" == alert ]]; then
+                p_alert+=("$(printf '%-7s %-9s %s%s' "$what" "$kind" "$path" "${info:+  ($info)}")")
+            else
+                p_other=$((p_other+1))
+            fi
+        done < "$pl"
+    done < <(find /var/log/starhard -maxdepth 1 -name 'persist-*.log' -mtime "-$DAYS" 2>/dev/null | sort)
+    sage=$(( ( $(date +%s) - $(stat -c %Y "$psnap") ) / 3600 ))
+    if [[ ${#p_alert[@]} -gt 0 ]]; then
+        bad "${#p_alert[@]} change(s) where malware persists — if you did not make them, investigate:"
+        for l in "${p_alert[@]:0:12}"; do detail "$l"; done
+        [[ ${#p_alert[@]} -gt 12 ]] && detail "… $(( ${#p_alert[@]} - 12 )) more in /var/log/starhard/persist-*.log"
+        note "Reviewed and expected? Acknowledge them: starhard-scan --persist-ack"
+    else
+        ok "No unexplained changes (snapshot ${sage}h old, $(grep -c . "$psnap") entries watched)"
+    fi
+    [[ $p_other -gt 0 ]] && note "$p_other change(s) explained by packages or service enable/disable — /var/log/starhard/persist-*.log"
+fi
 
 hdr "Audit trail (auditd) — last $DAYS days"
 if command -v ausearch >/dev/null 2>&1 && systemctl is-active -q auditd 2>/dev/null; then
@@ -2876,6 +3775,42 @@ if command -v ausearch >/dev/null 2>&1 && systemctl is-active -q auditd 2>/dev/n
         n="$(cnt "$k")"
         [[ "${n:-0}" -gt 0 ]] && note "$k: $n event(s)   → ausearch -k $k -ts $since -i | less"
     done
+    # Specific events worth an alert, not just a count. ausearch --format csv names its columns,
+    # so read them by header: ACTION, OBJ_PRIME (file), HOW (the executable).
+    acsv() {
+        ausearch -k "$1" -ts "$since" --format csv 2>/dev/null | awk -F, '
+            NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+            { print $col["ACTION"] "\t" $col["OBJ_PRIME"] "\t" $col["HOW"] }'
+    }
+    pkgmgr_re='^(dpkg|apt|apt-get|aptitude|unattended-upgr|rpm|dnf|dnf5|yum|zypper|pacman|apk|ldconfig|ldconfig\.real|flatpak|snapd|packagekitd)$'
+    mapfile -t pre_ev < <(acsv preload | while IFS=$'\t' read -r act obj how; do
+        [[ "$(basename "$how")" =~ $pkgmgr_re ]] || printf '%s by %s (%s)\n' "${obj:-?}" "$how" "$act"
+    done | sort | uniq -c | sed 's/^ *//')
+    if [[ ${#pre_ev[@]} -gt 0 ]]; then
+        bad "Library preload configuration written outside the package manager:"
+        for l in "${pre_ev[@]:0:6}"; do detail "$l"; done
+    fi
+    mapfile -t tam_ev < <(acsv log_tamper | while IFS=$'\t' read -r act obj how; do
+        [[ "$obj" =~ ^/var/log/(audit/|journal/|auth\.log|secure|wtmp|btmp|lastlog|faillog|sudo\.log|syslog|messages|aide/) ]] || continue
+        # SQLite rollback/WAL files beside wtmp.db and lastlog2.db come and go with every login
+        [[ "$obj" =~ \.db-(journal|wal|shm)$ ]] && continue
+        [[ "$(basename "$how")" =~ ^(logrotate|systemd-journald|auditd|$pkgmgr_re) ]] && continue
+        printf '%s by %s\n' "$obj" "$how"
+    done | sort | uniq -c | sed 's/^ *//')
+    if [[ ${#tam_ev[@]} -gt 0 ]]; then
+        bad "Security logs deleted or renamed by hand (journalctl --vacuum you ran yourself is harmless):"
+        for l in "${tam_ev[@]:0:6}"; do detail "$l"; done
+    fi
+    mapfile -t mod_ev < <(acsv modules | while IFS=$'\t' read -r act obj how; do
+        [[ "$act" == *unload* || "$act" == *delete* ]] && continue
+        b="$(basename "$how")"
+        if [[ "$b" =~ ^(kmod|modprobe|insmod|systemd-udevd|systemd-modules-load|systemd|udevadm)$ && "$how" =~ ^/(usr/)?(s?bin|lib)/ ]]; then continue; fi
+        printf '%s\n' "$how"
+    done | sort | uniq -c | sed 's/^ *//')
+    if [[ ${#mod_ev[@]} -gt 0 ]]; then
+        bad "Kernel modules loaded by an unusual program (rootkits load themselves this way):"
+        for l in "${mod_ev[@]:0:6}"; do detail "$l loads"; done
+    fi
     fl="$(ausearch -m USER_LOGIN -ts "$since" 2>/dev/null | grep -c 'res=failed' || true)"
     if [[ "${fl:-0}" -gt 20 ]]; then bad "$fl failed logins"; elif [[ "${fl:-0}" -gt 0 ]]; then note "$fl failed login(s)"; else ok "No failed logins"; fi
     # How far back does the audit log actually reach? Noisy rules can rotate a week away in hours.
@@ -2893,6 +3828,44 @@ if command -v ausearch >/dev/null 2>&1 && systemctl is-active -q auditd 2>/dev/n
     ok "auditd running"
 else
     bad "auditd not running"
+fi
+
+hdr "Kernel modules"
+taint="$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)"
+tl="$(taint_letters "${taint:-0}")"
+if [[ "${taint:-0}" == 0 ]]; then
+    ok "Kernel not tainted"
+elif [[ ! -d "/lib/modules/$(uname -r)" ]]; then
+    note "Kernel taint $tl, but /lib/modules/$(uname -r) is absent (container?) — module origins not checked"
+else
+    [[ "$tl" == *F* || "$tl" == *R* ]] && bad "Kernel taint $tl: a module was force-loaded or force-unloaded — rootkit behaviour unless you did it"
+    # Which modules carry a taint, and where did they come from?
+    t_bad=(); t_ok=()
+    for m in /sys/module/*/taint; do
+        tm="$(cat "$m" 2>/dev/null)"; [[ -n "$tm" ]] || continue
+        mod="$(basename "$(dirname "$m")")"
+        f="$(modinfo -n "$mod" 2>/dev/null)"
+        if [[ -z "$f" || "$f" == "(builtin)" ]]; then
+            t_bad+=("$mod [$tm] — no module file on disk (loaded from elsewhere, then removed?)")
+        elif [[ "$f" == */updates/dkms/* ]] && compgen -G "/var/lib/dkms/*/*/$(uname -r)/*/module/$(basename "${f%%.ko*}").ko*" >/dev/null; then
+            dk="$(compgen -G "/var/lib/dkms/*/*/$(uname -r)/*/module/$(basename "${f%%.ko*}").ko*" | head -1 | cut -d/ -f5,6)"
+            t_ok+=("$mod [$tm] — DKMS build of ${dk/\//\ }")
+        else
+            v="$(pkg_verify "$f")"
+            case "$v" in
+                ok\ *)  t_ok+=("$mod [$tm] — package ${v#ok }") ;;
+                *)      t_bad+=("$mod [$tm] — $f ($v)") ;;
+            esac
+        fi
+    done
+    if [[ ${#t_bad[@]} -gt 0 ]]; then
+        bad "Tainting kernel module(s) that no package or DKMS accounts for:"
+        for l in "${t_bad[@]}"; do detail "$l"; done
+    fi
+    if [[ ${#t_ok[@]} -gt 0 ]]; then
+        note "Kernel taint $tl from known out-of-tree/unsigned module(s) (P proprietary, O out-of-tree, E unsigned):"
+        for l in "${t_ok[@]:0:6}"; do detail "$l"; done
+    fi
 fi
 
 hdr "Keylogger indicators"
@@ -2992,6 +3965,69 @@ else
     note "USBGuard not installed — run StarHard section 20"
 fi
 
+hdr "Network exposure"
+# What accepts connections from outside this machine, and does the firewall let it through?
+# "Reachable" services are remembered in $STATE/listeners.baseline; a new one is flagged.
+if command -v ss >/dev/null 2>&1; then
+    fwr="$(mktemp)"; fw_rules > "$fwr"
+    read -r eph_lo eph_hi < /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || { eph_lo=32768; eph_hi=60999; }
+    declare -A seen=() reach=() unitof=()
+    blocked=(); tail_only=(); on_if=()
+    while IFS=$'\t' read -r proto addr port proc pid; do
+        scope="$(addr_scope "$addr")"
+        [[ "$scope" == loop ]] && continue
+        [[ "$proto" == udp && ( "$port" == 68 || "$port" == 546 ) ]] && continue   # DHCP clients
+        pk="$port"
+        [[ "$proto" == udp && "$port" -ge "$eph_lo" && "$port" -le "$eph_hi" ]] 2>/dev/null && pk="ephemeral"
+        key="$proto/$pk $proc"
+        [[ -n "${seen[$key|$scope]:-}" ]] && continue
+        seen[$key|$scope]=1
+        if [[ "$scope" == tailnet ]]; then tail_only+=("$key"); continue; fi
+        v="$(fw_verdict "$proto" "$port" "$fwr")"
+        case "$v" in
+            open\ *)  reach[$key]="${v#open } ($scope)"; [[ -n "$pid" ]] && unitof[$key]="$(unit_of "$pid")" ;;
+            open-on\ *) on_if+=("$key via ${v#open-on }") ;;
+            *)        blocked+=("$key") ;;
+        esac
+    done < <(listeners)
+    rm -f "$fwr"
+    base="$STATE/listeners.baseline"
+    if [[ $ACCEPT_LISTENERS -eq 1 || ! -e "$base" ]]; then
+        [[ -e "$base" ]] && note "Reachable services accepted as the new baseline ($base)" \
+                         || note "First run: reachable services recorded as the baseline ($base)"
+        { for k in "${!reach[@]}"; do echo "$k"; done; } | sort > "$base"
+    fi
+    if [[ ${#reach[@]} -eq 0 ]]; then
+        ok "Nothing is reachable from the network (firewall blocks every listening port)"
+    else
+        while IFS= read -r k; do
+            if grep -qxF -- "$k" "$base" 2>/dev/null; then note "Reachable: $k from ${reach[$k]}"
+            else bad "NEW reachable service: $k from ${reach[$k]} — expected? starhard-status --accept-listeners"; fi
+            u="${unitof[$k]:-}"
+            if [[ -n "$u" ]] && command -v systemd-analyze >/dev/null 2>&1; then
+                sc="$(systemd-analyze security --no-pager "$u" 2>/dev/null \
+                      | awk '/Overall exposure level/ { for (i = 1; i <= NF; i++) { if ($i ~ /^[0-9]+([.][0-9]+)?$/) n = $i; if ($i ~ /^[A-Z]+$/) w = $i }
+                                                       print n, w }')"
+                [[ "$sc" == *UNSAFE* || "$sc" == *EXPOSED* ]] && detail "$u sandboxing: ${sc% *}/10 ${sc##* } (10 = no sandboxing) — tighten with StarHard.sh --sandbox-services"
+            fi
+        done < <(printf '%s\n' "${!reach[@]}" | sort)
+    fi
+    if [[ ${#on_if[@]} -gt 0 ]]; then
+        # "udp/123 ntpd via tailscale0" → grouped per interface, duplicates (IPv4 + IPv6) merged
+        printf '%s\n' "${on_if[@]}" | sort -u | awk '{ ifc = $NF; sub(/ via [^ ]+$/, ""); l[ifc] = l[ifc] (l[ifc] ? ", " : "") $0 }
+                                                  END { for (i in l) print i "\t" l[i] }' \
+            | while IFS=$'\t' read -r ifc lst; do detail "Firewall allows on $ifc only: $lst"; done
+    fi
+    [[ ${#blocked[@]} -gt 0 ]] && ok "Listening on the LAN but blocked by the firewall: $(printf '%s, ' "${blocked[@]}" | sed 's/, $//')"
+    [[ ${#tail_only[@]} -gt 0 ]] && detail "Tailnet only: $(printf '%s, ' "${tail_only[@]}" | sed 's/, $//')"
+fi
+# Docker publishes ports with its own NAT rules, which are evaluated before ufw/firewalld's input chains
+if command -v docker >/dev/null 2>&1; then
+    dports="$(docker ps --format '{{.Ports}}' 2>/dev/null | tr ',' '\n' | sed 's/^ *//' \
+        | grep -E '^(0\.0\.0\.0|\[?::\]?):[0-9]+->' | sed -E 's/^.*:([0-9]+)->[0-9]+\/([a-z]+).*/\1\/\2/' | sort -u | tr '\n' ' ')"
+    [[ -n "$dports" ]] && bad "Docker publishes ${dports}to every interface — these BYPASS the host firewall (bind with -p 127.0.0.1:PORT:PORT, or filter in the DOCKER-USER chain)"
+fi
+
 hdr "Intrusion prevention"
 if command -v cscli >/dev/null 2>&1 && systemctl is-active -q crowdsec 2>/dev/null; then
     n="$(cscli decisions list -o raw 2>/dev/null | tail -n +2 | grep -c . || true)"
@@ -3006,17 +4042,90 @@ else
     bad "No intrusion prevention service running"
 fi
 if command -v ufw >/dev/null 2>&1; then
-    if ufw status 2>/dev/null | grep -q 'Status: active'; then ok "ufw active"; else bad "ufw INACTIVE"; fi
+    if ufw status 2>/dev/null | grep -q 'Status: active'; then
+        ok "ufw active"
+        ufw status verbose 2>/dev/null | grep -q 'deny (outgoing)' && ok "Outbound default-deny active (section 25)"
+    else bad "ufw INACTIVE"; fi
 elif command -v firewall-cmd >/dev/null 2>&1; then
     if firewall-cmd --state 2>/dev/null | grep -q running; then ok "firewalld running"; else bad "firewalld not running"; fi
 elif command -v nft >/dev/null 2>&1 && [[ -f /etc/starhard/firewall.nft ]]; then
     if nft list table inet starhard >/dev/null 2>&1; then ok "nftables: StarHard default-deny table loaded"; else bad "nftables: StarHard table NOT loaded — run: nft -f /etc/starhard/firewall.nft"; fi
 fi
-# Docker publishes ports with its own NAT rules, which are evaluated before ufw/firewalld's input chains
-if command -v docker >/dev/null 2>&1; then
-    dports="$(docker ps --format '{{.Ports}}' 2>/dev/null | tr ',' '\n' | sed 's/^ *//' \
-        | grep -E '^(0\.0\.0\.0|\[?::\]?):[0-9]+->' | sed -E 's/^.*:([0-9]+)->[0-9]+\/([a-z]+).*/\1\/\2/' | sort -u | tr '\n' ' ')"
-    [[ -n "$dports" ]] && note "Docker publishes ${dports}to every interface — these bypass the host firewall (bind with -p 127.0.0.1:PORT:PORT, or filter in the DOCKER-USER chain)"
+
+hdr "Boot chain & disk encryption"
+# Report only — StarHard never changes firmware, Secure Boot or disk encryption (too easy to
+# leave a machine unbootable). Accept what you have decided to live with in /etc/starhard/status-accept.
+if [[ -d /sys/firmware/efi ]]; then
+    sbf="$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -1)"
+    sb="$( [[ -n "$sbf" ]] && od -An -t u1 -j4 -N1 "$sbf" 2>/dev/null | tr -d ' ' )"
+    if [[ "$sb" == 1 ]]; then ok "Secure Boot enabled"
+    elif [[ "$sb" == 0 ]]; then bad "Secure Boot is OFF — anything can boot, including a modified kernel or bootloader (enable it in firmware setup; DKMS modules then need MOK signing)"
+    else note "Secure Boot state unknown"; fi
+    lk="$(cat /sys/kernel/security/lockdown 2>/dev/null)"
+    if [[ "$lk" == *"[integrity]"* || "$lk" == *"[confidentiality]"* ]]; then ok "Kernel lockdown: $(grep -o '\[[a-z]*\]' <<< "$lk" | tr -d '[]')"
+    elif [[ -n "$lk" ]]; then
+        # lockdown refuses unsigned modules: with one loaded (taint E), turning it on breaks that driver
+        tn="$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)"
+        if (( ${tn:-0} & 8192 )); then
+            note "Kernel lockdown off — but an unsigned module is loaded (see Kernel modules): lockdown would refuse it at boot. Sign it with a MOK key first, then StarHard.sh --boot-lockdown"
+        else
+            note "Kernel lockdown off — root can modify the running kernel (on with Secure Boot, or boot parameter lockdown=integrity: StarHard.sh --boot-lockdown)"
+        fi
+    fi
+else
+    note "Legacy BIOS boot — Secure Boot is not available"
+fi
+# Root, /home, /var and swap: is each on an encrypted (LUKS) device?
+enc_any=0
+for mp in / /home /var; do
+    src="$(findmnt -no SOURCE "$mp" 2>/dev/null | sed 's/\[.*\]$//')"
+    [[ -n "$src" && -b "$src" ]] || continue
+    [[ "$mp" != / && "$(findmnt -no SOURCE /)" == "$(findmnt -no SOURCE "$mp")" ]] && continue
+    if blk_chain_has "$src" crypt; then
+        enc_any=1
+        li="$(luks_info "$src")"
+        if [[ "$li" == 1\ * ]]; then
+            bad "$mp is LUKS1 (${li#* }) — weak key derivation against offline guessing: cryptsetup convert --type luks2, then luksConvertKey --pbkdf argon2id"
+        elif [[ "$li" == *pbkdf2* ]]; then
+            bad "$mp is LUKS2 but a key slot uses PBKDF2 — cryptsetup luksConvertKey --pbkdf argon2id <device>"
+        else
+            ok "$mp encrypted${li:+ (LUKS$li)}"
+        fi
+    else
+        bad "$mp is NOT encrypted ($src) — anyone with the disk reads everything; a stolen laptop is a full compromise"
+    fi
+done
+while read -r sw stype _; do
+    [[ "$sw" == Filename ]] && continue
+    if [[ "$sw" == /dev/zram* ]]; then ok "Swap $sw is compressed RAM (never written to disk)"; continue; fi
+    if [[ "$stype" == file ]]; then dev="$(findmnt -no SOURCE -T "$sw" 2>/dev/null | sed 's/\[.*\]$//')"; else dev="$sw"; fi
+    if [[ -n "$dev" ]] && blk_chain_has "$dev" crypt; then ok "Swap $sw is encrypted"
+    elif [[ $enc_any -eq 1 ]]; then bad "Swap $sw is NOT encrypted while the system is — memory (keys, passwords) is paged to disk in clear"
+    else detail "Swap $sw is unencrypted (as is the system)"; fi
+done < /proc/swaps
+# Bootloader: a GRUB password hash in a world-readable grub.cfg can be cracked offline
+for g in /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
+    [[ -f "$g" ]] || continue
+    if grep -q 'password_pbkdf2' "$g" 2>/dev/null; then
+        if [[ "$(stat -c %a "$g")" =~ [1-7]$ ]]; then bad "$g holds the GRUB password hash and is world-readable — chmod 600 $g"
+        else ok "GRUB password set, $g not world-readable"; fi
+    else
+        note "No GRUB password — at the keyboard anyone can edit boot entries (init=/bin/sh): StarHard.sh --sections 17"
+    fi
+    break
+done
+# Firmware: pending updates (cached metadata only — no network here) and the Host Security ID
+if command -v fwupdmgr >/dev/null 2>&1; then
+    fw="$(timeout 30 fwupdmgr get-updates --no-unreported-check --no-metadata-check --no-authenticate 2>/dev/null)"; frc=$?
+    if [[ $frc -eq 0 && -n "$fw" ]]; then
+        bad "Firmware updates available — see: fwupdmgr get-updates   install: fwupdmgr update"
+    elif [[ $frc -eq 2 ]]; then
+        ok "Firmware up to date (as of the last metadata refresh: fwupdmgr refresh)"
+    elif [[ $frc -eq 124 ]]; then
+        note "fwupd did not answer within 30s"
+    fi
+    hsi="$(timeout 30 fwupdmgr security --force 2>/dev/null | grep -o 'HSI:[0-9][^ ]*' | head -1)"
+    [[ -n "$hsi" ]] && detail "Platform security level $hsi (0 = none … 4+ = strong; details: fwupdmgr security)"
 fi
 
 hdr "Lynis"
@@ -3149,6 +4258,8 @@ printf '%s %s\n' "$FP" "$ISSUES" > "$STATE_DIR/notify-state"
 exit 0
 __STARHARD_NOTIFY__
     write_timer starhard-notify "StarHard daily status check (notifies on change)" daily /usr/local/sbin/starhard-notify
+    # Daily persistence sweep: autostart, cron, units, SSH keys, SUID, PAM, hooks, kernel modules
+    write_timer starhard-persist "StarHard daily persistence sweep" daily "/usr/local/sbin/starhard-scan --persist"
     install_notify_hooks
 
     # Retire rkhunter/chkrootkit if a previous version installed them
@@ -3375,6 +4486,8 @@ EOF
         remount_with /tmp nosuid,nodev,noexec || info "/tmp is not a separate mount — consider 'systemctl enable tmp.mount' or an fstab entry"
         remount_with /var/tmp nosuid,nodev,noexec || info "/var/tmp is not a separate mount — skipped"
 
+        proc_hidepid
+
         # Unneeded network services
         local s
         for s in avahi-daemon.socket avahi-daemon.service cups.socket cups.service cups-browsed.service bluetooth.service; do
@@ -3383,6 +4496,43 @@ EOF
 
     fi
     return 0
+}
+
+proc_hidepid() {
+    # /proc with hidepid: users see only their own processes (no reading other users' command lines,
+    # environment or open files). systemd-logind runs without CAP_SYS_PTRACE, so it gets the exempt
+    # group; polkit too. Takes full effect after a reboot (logind picks up its group then).
+    has_systemd || { info "hidepid: needs systemd (for the logind exemption) — skipped"; return 0; }
+    if proc_hidepid_on; then info "/proc already hides other users' processes"; return 0; fi
+    local hp=invisible gid u
+    printf '%s\n%s\n' 5.8 "$(uname -r | cut -d- -f1)" | sort -V -C || hp=2   # "invisible" needs Linux 5.8+
+    if [[ $DRY_RUN -eq 1 ]]; then info "DRY-RUN: would mount /proc with hidepid=$hp and exempt group 'proc' (logind, polkit)"; return 0; fi
+    if ! getent group proc >/dev/null; then
+        groupadd -r proc && rb "groupdel proc 2>/dev/null || true"
+    fi
+    gid="$(getent group proc | cut -d: -f3)"
+    [[ "$gid" =~ ^[0-9]+$ ]] || { warn "Could not create group 'proc' — hidepid skipped"; return 0; }
+    for u in polkitd polkit _polkitd; do
+        if id "$u" >/dev/null 2>&1 && ! id -nG "$u" | grep -qw proc; then
+            usermod -aG proc "$u" && rb "gpasswd -d '$u' proc >/dev/null 2>&1 || true"
+        fi
+    done
+    write_file /etc/systemd/system/systemd-logind.service.d/50-starhard-hidepid.conf 644 <<'EOF'
+# StarHard: logind must see every process to track sessions while /proc uses hidepid
+[Service]
+SupplementaryGroups=proc
+EOF
+    systemctl daemon-reload
+    backup_file /etc/fstab
+    # the proc filesystem only understands a numeric gid
+    if grep -Eq '^\S+\s+/proc\s' /etc/fstab; then
+        sed -i -E "s|^(\S+\s+/proc\s+proc\s+)\S+|\1defaults,hidepid=$hp,gid=$gid|" /etc/fstab
+    else
+        echo "proc /proc proc defaults,hidepid=$hp,gid=$gid 0 0" >> /etc/fstab
+    fi
+    rb "mount -o remount,hidepid=0 /proc 2>/dev/null || true"
+    run "remount /proc with hidepid=$hp (group proc exempt)" mount -o "remount,hidepid=$hp,gid=$gid" /proc
+    info "hidepid is live; reboot so systemd-logind runs with the exempt group"
 }
 
 #===============================================================================
@@ -3928,8 +5078,30 @@ bp_missing() {
     echo "${out# }"
 }
 
+unsigned_modules() {
+    # Loaded modules the kernel tainted as unsigned (E): lockdown=integrity refuses them at boot.
+    local m t
+    for m in /sys/module/*/taint; do
+        t="$(cat "$m" 2>/dev/null)"
+        [[ "$t" == *E* ]] && basename "$(dirname "$m")"
+    done
+    return 0
+}
+
 sec_bootparams() {
-    local params missing
+    local params missing unsigned
+    if [[ $BOOT_LOCKDOWN -eq 1 ]]; then
+        unsigned="$(unsigned_modules | tr '\n' ' ')"
+        if [[ -n "$unsigned" ]]; then
+            warn "lockdown=integrity will refuse these loaded, unsigned modules at the next boot: ${unsigned% }"
+            warn "Sign them with a MOK key (DKMS: /var/lib/dkms/mok.pub + mokutil --import) before enabling lockdown"
+            # never on -y: an unattended run must not cost the machine its Wi-Fi or GPU driver
+            if [[ $ASSUME_YES -eq 1 ]] || ! ask "Add lockdown=integrity anyway (those drivers stop working)?"; then
+                BOOT_LOCKDOWN=0
+                info "lockdown=integrity left out; the other boot parameters still apply"
+            fi
+        fi
+    fi
     params="$(boot_param_list)"
     info "Parameters: $params"
     if [[ $IS_PI -eq 1 ]]; then
@@ -4219,6 +5391,77 @@ sec_secure_net() {
     return 0
 }
 
+#===============================================================================
+# 25. Outbound filtering (opt-in: --egress-filter / --egress-allow)
+#===============================================================================
+egress_ports() {
+    # DNS, DNS-over-TLS, NTP, HTTP(S) for updates, DHCPv4/v6 client requests
+    local p="53/udp 53/tcp 853/tcp 123/udp 80/tcp 443/tcp 67/udp 547/udp"
+    # Tailscale: WireGuard and STUN to reach peers and DERP relays
+    [[ $HAS_TAILSCALE -eq 1 ]] && p+=" 41641/udp 3478/udp"
+    [[ -n "$EGRESS_ALLOW" ]] && p+=" ${EGRESS_ALLOW//,/ }"
+    echo "$p"
+}
+
+sec_egress() {
+    if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q 'Status: active'; then
+        warn "Outbound filtering is implemented for ufw, and ufw is not active here — skipped"
+        return 0
+    fi
+    info "Outbound default-deny; allowed out: $(egress_ports)"
+    [[ "$PROFILE" == desktop ]] && warn "Desktop profile: anything on other ports stops working (games, VPNs, mail clients, SSH/git over SSH). Add ports with --egress-allow."
+    info "Container traffic is forwarded, not output — Docker/Podman networks are not affected by this policy"
+    if [[ $DRY_RUN -eq 0 ]]; then
+        ask "Switch outgoing traffic to default-deny now?" || { info "Outbound policy unchanged"; return 0; }
+    fi
+    local p
+    for p in $(egress_ports); do
+        if ufw status 2>/dev/null | grep -Eq "^${p} +ALLOW OUT "; then continue; fi
+        rb "ufw delete allow out $p >/dev/null 2>&1 || true"
+        run "allow outgoing $p" ufw allow out "$p"
+    done
+    if [[ $HAS_TAILSCALE -eq 1 ]] && ! ufw status 2>/dev/null | grep -q 'ALLOW OUT.*on tailscale0'; then
+        rb "ufw delete allow out on tailscale0 >/dev/null 2>&1 || true"
+        run "allow all outgoing traffic on tailscale0" ufw allow out on tailscale0
+    fi
+    if egress_deny_on; then
+        orig_mark "ufwdefault:outgoing"
+    else
+        rb "ufw default allow outgoing"
+        run "outgoing default policy: deny" ufw default deny outgoing
+    fi
+    return 0
+}
+
+#===============================================================================
+# 26. Boot chain & disk encryption (report only — never changed by StarHard)
+#===============================================================================
+sec_bootchain() {
+    if [[ -d /sys/firmware/efi ]]; then
+        if secure_boot_on; then log "Secure Boot is enabled"
+        else warn "Secure Boot is OFF: a modified bootloader or kernel boots unnoticed. Enable it in the firmware setup (DKMS modules then need MOK signing: see mokutil --import)"; fi
+    else
+        info "Legacy BIOS boot — Secure Boot is not available on this machine"
+    fi
+    local root; root="$(mount_dev /)"
+    if [[ -b "$root" ]]; then
+        if root_encrypted; then
+            if command -v cryptsetup >/dev/null 2>&1 && ! luks_kdf_strong; then
+                warn "Root is encrypted, but with LUKS1 or a PBKDF2 key slot — weak against offline guessing. Upgrade: cryptsetup convert --type luks2, then cryptsetup luksConvertKey --pbkdf argon2id"
+            else
+                log "Root filesystem is encrypted"
+            fi
+        else
+            warn "Root filesystem ($root) is NOT encrypted: whoever has the disk has everything. Encryption needs a reinstall or an offline conversion (cryptsetup reencrypt --encrypt) — plan it, back up first"
+        fi
+        swap_encrypted || warn "Swap is not encrypted: paged-out memory (keys, passwords) lands on disk in clear. Use zram, or encrypted swap"
+    fi
+    grub_cfg_private || warn "grub.cfg is readable by other users — section 17 tightens it"
+    command -v fwupdmgr >/dev/null 2>&1 && info "Firmware: check for updates with: fwupdmgr refresh && fwupdmgr get-updates   (starhard-status reports pending ones)"
+    info "Section 26 only reports. starhard-status repeats these checks daily; accept a finding you will live with in /etc/starhard/status-accept"
+    return 0
+}
+
 save_config() {
     # Remember the options for re-runs, --audit and the helpers
     [[ $DRY_RUN -eq 0 ]] || return 0
@@ -4238,6 +5481,8 @@ SANDBOX=$SANDBOX
 DOCKER_HARDEN=$DOCKER_HARDEN
 SECURE_DNS=$SECURE_DNS
 SECURE_TIME=$SECURE_TIME
+EGRESS=$EGRESS
+EGRESS_ALLOW=$EGRESS_ALLOW
 EOF
     chmod 644 "$CONF_FILE"
 }
@@ -4257,6 +5502,13 @@ fi
 #===============================================================================
 # Run sections
 #===============================================================================
+# Persistence sweep around the run: report what changed BEFORE StarHard touches anything (so nothing
+# slips in under its changes), then take a fresh snapshot afterwards so StarHard's own files do not alert.
+persist_helper_ok() { [[ -x /usr/local/sbin/starhard-scan ]] && grep -q -- '--persist-rebase' /usr/local/sbin/starhard-scan; }
+if [[ $DRY_RUN -eq 0 ]] && persist_helper_ok && [[ -s "$STATE_DIR/persist.snapshot" ]]; then
+    info "Persistence sweep before changing anything (starhard-status lists any unexplained change)"
+    /usr/local/sbin/starhard-scan --persist --quiet < /dev/null >> "$LOG_FILE" 2>&1 || true
+fi
 section 1  "packages"                          sec_packages
 section 2  "sysctl hardening"                  sec_sysctl
 section 3  "kernel module blacklist"           sec_modules
@@ -4281,6 +5533,8 @@ section 20 "USB device control"                sec_usb
 [[ $SANDBOX -eq 1 ]]       && section 22 "service sandboxing (opt-in)"         sec_sandbox
 [[ $DOCKER_HARDEN -eq 1 ]] && section 23 "Docker daemon (opt-in)"              sec_docker
 [[ -n "$SECURE_DNS" || $SECURE_TIME -eq 1 ]] && section 24 "encrypted DNS / authenticated time (opt-in)" sec_secure_net
+[[ $EGRESS -eq 1 ]]        && section 25 "outbound filtering (opt-in)"          sec_egress
+section 26 "boot chain & disk encryption (report)" sec_bootchain
 section 18 "Lynis audit + report analysis"     sec_lynis
 
 #===============================================================================
@@ -4300,6 +5554,10 @@ if [[ $DRY_RUN -eq 0 ]]; then
     } >> "$ROLLBACK"
     save_config
     write_original_rollback
+    if persist_helper_ok; then
+        info "Persistence snapshot refreshed (StarHard's own changes are not reported as findings)"
+        /usr/local/sbin/starhard-scan --persist-rebase --quiet < /dev/null >> "$LOG_FILE" 2>&1 || true
+    fi
 fi
 
 #===============================================================================
@@ -4320,11 +5578,11 @@ echo "  7  Firewall (ufw/firewalld; SSH preserved when run over SSH)"
 echo "  8  Intrusion prevention: $IDS$( [[ "$IDS" == "crowdsec" ]] && echo ' + firewall bouncer (fail2ban disabled)')"
 echo "  9  auditd rules + retention + process accounting"
 echo "  10 AIDE baseline + daily check timer + refresh after package changes"
-echo "  11 Weekly starhard-scan: ClamAV, unhide, package integrity, Lynis; daily starhard-notify"
+echo "  11 Weekly starhard-scan: ClamAV, unhide, package integrity, Lynis; daily persistence sweep + starhard-notify"
 echo "  12 Automatic security updates"
 echo "  13 Banners, permissions (tighten-only), sudo use_pty/logfile"
 echo "  14 AppArmor enforce / SELinux status"
-echo "  15 ctrl-alt-del masked, persistent journald, /dev/shm noexec$( [[ "$PROFILE" == "server" ]] && echo ', /tmp noexec, avahi/cups/bt masked')"
+echo "  15 ctrl-alt-del masked, persistent journald, /dev/shm noexec$( [[ "$PROFILE" == "server" ]] && echo ', /tmp noexec, /proc hidepid, avahi/cups/bt masked')"
 echo "  16 Cleanup: legacy packages, residuals, old kernels, docker (opt-in)"
 echo "  17 GRUB password (interactive)"
 echo "  18 Lynis audit run, warnings/suggestions mapped to sections, index tracked in $STATE_DIR/lynis-index"
@@ -4333,8 +5591,10 @@ echo "  20 USBGuard: $( [[ "$PROFILE" == "server" ]] && echo 'block unknown devi
 [[ $BOOT_PARAMS -eq 1 ]]   && echo "  21 Kernel boot parameters: $(boot_param_list)"
 [[ $SANDBOX -eq 1 ]]       && echo "  22 systemd sandbox drop-ins for network-facing services"
 [[ $DOCKER_HARDEN -eq 1 ]] && echo "  23 Docker daemon.json hardening"
+[[ $EGRESS -eq 1 ]]        && echo "  25 Outbound default-deny (ufw): $(egress_ports)"
+echo "  26 Boot chain & disk encryption: reported above (never changed)"
 [[ -n "$SECURE_DNS" || $SECURE_TIME -eq 1 ]] && echo "  24$( [[ -n "$SECURE_DNS" ]] && echo " DNS-over-TLS ($SECURE_DNS)")$( [[ $SECURE_TIME -eq 1 ]] && echo ' NTS time (chrony)')"
-[[ $BOOT_PARAMS -eq 0 || $SANDBOX -eq 0 || $DOCKER_HARDEN -eq 0 ]] && echo "  Opt-in extras not used: see --help (--boot-params, --sandbox-services, --docker-harden, --secure-dns, --secure-time)"
+[[ $BOOT_PARAMS -eq 0 || $SANDBOX -eq 0 || $DOCKER_HARDEN -eq 0 || $EGRESS -eq 0 ]] && echo "  Opt-in extras not used: see --help (--boot-params, --sandbox-services, --docker-harden, --secure-dns, --secure-time, --egress-filter)"
 echo
 echo "Backups + rollback script: $BACKUP_DIR"
 echo "Log: $LOG_FILE"

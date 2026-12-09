@@ -1,0 +1,27 @@
+# section	name	what it covers	CIS Benchmark chapter (topic; item numbers vary by edition)	MITRE ATT&CK techniques it hardens against or detects
+1	packages	security tooling installed: AIDE, auditd, ClamAV, Lynis, unhide, fail2ban/CrowdSec	Initial Setup — software and patch management	—
+2	sysctl	kernel and network parameters (ptrace, BPF, kexec, redirects, source routing, rp_filter)	Initial Setup — additional process hardening; Network Configuration — network parameters	T1055 Process Injection; T1068 Exploitation for Privilege Escalation
+3	modules	unused filesystems and network protocols blacklisted	Initial Setup — filesystem configuration; Network Configuration — uncommon protocols	T1068 Exploitation for Privilege Escalation
+4	auth	password hashing and quality, account lockout, umask, cron restriction	Access, Authentication and Authorization — PAM, password policy, user accounts	T1110 Brute Force; T1053.003 Cron
+5	coredump	core dumps disabled	Initial Setup — additional process hardening	T1003 OS Credential Dumping
+6	ssh	sshd configuration verified with sshd -T	Access, Authentication and Authorization — SSH server	T1021.004 SSH; T1110 Brute Force
+7	firewall	default-deny inbound; Tailscale/Pi-hole aware	Host Based Firewall	T1190 Exploit Public-Facing Application; T1133 External Remote Services
+8	ips	fail2ban or CrowdSec with a firewall bouncer	Host Based Firewall (supplementary)	T1110 Brute Force
+9	auditd	audit rules (identity, privilege, modules, preload, input devices, log deletion), retention	Logging and Auditing — auditd	T1098 Account Manipulation; T1547.006 Kernel Modules and Extensions; T1574.006 Dynamic Linker Hijacking; T1070.002 Clear Linux or Mac System Logs; T1056.001 Keylogging
+10	aide	file-integrity baseline, daily check, refresh after package changes, volatile paths excluded	Initial Setup — filesystem integrity checking	T1565.001 Stored Data Manipulation; T1036 Masquerading
+11	scanners	weekly ClamAV/unhide/package-integrity/Lynis; daily persistence sweep; status and alerting	System Maintenance — system file permissions and integrity	T1543.002 Systemd Service; T1053.003 Cron; T1547.013 XDG Autostart Entries; T1546.004 Unix Shell Configuration Modification; T1098.004 SSH Authorized Keys; T1548.001 Setuid and Setgid; T1556.003 Pluggable Authentication Modules; T1014 Rootkit
+12	autoupdate	automatic security updates	Initial Setup — software and patch management	T1190 Exploit Public-Facing Application
+13	perms	login banners, sensitive file modes, sudo use_pty and logging	Initial Setup — warning banners; System Maintenance — file permissions; Access — sudo	T1548.003 Sudo and Sudo Caching
+14	mac	AppArmor enforcing / SELinux status	Initial Setup — mandatory access control	T1068 Exploitation for Privilege Escalation
+15	services	ctrl-alt-del, journald persistence, /dev/shm and /tmp mount options, /proc hidepid, unneeded services	Initial Setup — filesystem configuration; Services; Logging and Auditing — journald	T1057 Process Discovery; T1059 Command and Scripting Interpreter
+16	cleanup	legacy insecure packages and residual configs removed	Services — service clients	—
+17	grub	bootloader password and grub.cfg permissions	Initial Setup — secure boot settings	T1542 Pre-OS Boot
+18	lynis	Lynis audit, findings mapped back to sections, index tracked	(assessment)	—
+19	pi	Raspberry Pi: EEPROM, boot config auditing, radios, serial console	(platform)	T1542 Pre-OS Boot
+20	usb	USBGuard; HID and USB-network blocking while locked	Initial Setup — filesystem configuration (removable media)	T1200 Hardware Additions; T1091 Replication Through Removable Media
+21	bootparams	kernel boot parameters (init_on_alloc, slab_nomerge, lockdown)	Initial Setup — additional process hardening	T1068 Exploitation for Privilege Escalation; T1014 Rootkit
+22	sandbox	systemd sandboxing for network-facing services	Services	T1190 Exploit Public-Facing Application
+23	docker	Docker daemon hardening	(container runtime)	T1610 Deploy Container; T1611 Escape to Host
+24	secure-net	DNS-over-TLS, NTS-authenticated time	Initial Setup — time synchronization	T1557 Adversary-in-the-Middle
+25	egress	outbound default-deny with an allow-list	Host Based Firewall	T1041 Exfiltration Over C2 Channel; T1048 Exfiltration Over Alternative Protocol; T1071 Application Layer Protocol
+26	bootchain	Secure Boot, kernel lockdown, LUKS version/KDF, swap encryption, grub.cfg (report only)	Initial Setup — secure boot settings	T1542 Pre-OS Boot; T1005 Data from Local System
